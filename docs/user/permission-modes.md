@@ -34,4 +34,13 @@ Providers enforce permissions differently, and some read-only actions proceed ev
 - **Antigravity**: May still send native approval prompts in **Full access**.
 - **ACP Registry agents**: T3 Code answers their approval requests according to the selected mode; see [ACP Registry permissions](./providers-acp.md#permissions-and-terminals).
 
+**This build (privacy fork)** declines removals that Codex in **Full access** and Antigravity in
+**Auto** or **Full access** would otherwise run unasked: a command that runs `rm`, `rmdir`,
+`unlink` or `find … -delete`, including through a path, quotes, escapes, line continuations or a
+`sh -c` script. The agent is told the command was declined and carries on without it. This is a
+check of the command's text, not a sandbox. It does not catch a removal the shell only assembles
+when the command runs (variables, substitutions, globs, aliases, `eval`), brace-built names such
+as `{r,}m`, interpreter one-liners such as `python -c`, or a script the agent wrote first. A
+command longer than 8 KiB is declined without being checked.
+
 See the [provider guides](./install.md#providers) for provider-specific setup and limits.
