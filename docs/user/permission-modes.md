@@ -41,6 +41,7 @@ Providers enforce permissions differently, and some read-only actions proceed ev
 check of the command's text, not a sandbox. It does not catch a removal the shell only assembles
 when the command runs (variables, substitutions, globs, aliases, `eval`), brace-built names such
 as `{r,}m`, interpreter one-liners such as `python -c`, or a script the agent wrote first. A
-command longer than 8 KiB is declined without being checked.
+command longer than 8 KiB is declined without being checked, and so is an Antigravity command
+that T3 has only in shortened form.
 
 See the [provider guides](./install.md#providers) for provider-specific setup and limits.
