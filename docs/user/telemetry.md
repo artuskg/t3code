@@ -10,7 +10,7 @@ T3 Code sends lightweight product usage events and relay connection traces to ke
 
 ## Product usage events
 
-Once opted in, the server sends usage events to `ingest.t3.codes` under a hashed random install ID (plus a hashed T3 Connect account ID when signed in, and random client device IDs). Events contain provider, catalog model name (non-catalog models report as custom), reasoning effort, permission mode, turn/request outcome, duration, release channel, and token counts.
+Once opted in, the server sends usage events to the endpoint you set in `T3CODE_TELEMETRY_HOST`, under the key in `T3CODE_TELEMETRY_KEY`; what that endpoint keeps or forwards is up to whoever runs it. Events go under a hashed random install ID (plus a hashed T3 Connect account ID when signed in, and random client device IDs). Events contain provider, catalog model name (non-catalog models report as custom), reasoning effort, permission mode, turn/request outcome, duration, release channel, and token counts.
 
 ## Disable telemetry
 
