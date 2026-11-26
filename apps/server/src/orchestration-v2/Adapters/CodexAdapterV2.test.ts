@@ -2268,6 +2268,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       decision: "decline",
     },
     {
+      name: "line-continued removal",
+      command: "r\\\nm -rf ./node_modules",
+      networkApprovalContext: undefined,
+      asks: false,
+      decision: "decline",
+    },
+    {
       name: "dangerous command",
       command: "/bin/bash -lc 'git reset --hard'",
       networkApprovalContext: undefined,
