@@ -225,11 +225,17 @@ const ANTIGRAVITY_DENIED_FORGE_TOOLS: ReadonlySet<string> = new Set([
 const ANTIGRAVITY_MCP_TOOL_TITLE =
   /^(?:Run mcp_t3-code_|Running |MCP Tool )(?<tool>[A-Za-z0-9_]+)\??$/;
 
+// Fork: an empty or blank CommandLine names no command, so it must not mask the title.
+function antigravityCommandLine(rawInput: Record<string, unknown> | undefined): string | undefined {
+  const commandLine = rawInput?.CommandLine;
+  return typeof commandLine === "string" && commandLine.trim() !== "" ? commandLine : undefined;
+}
+
 function antigravityRequestNamesDeniedForgeTool(
   request: EffectAcpSchema.RequestPermissionRequest,
 ): boolean {
   const rawInput = unknownRecord(request.toolCall.rawInput);
-  if (typeof rawInput?.CommandLine === "string") return false;
+  if (antigravityCommandLine(rawInput) !== undefined) return false;
   const tool =
     rawInput?.ServerName === undefined || rawInput.ServerName === "t3-code"
       ? typeof rawInput?.ToolName === "string"
@@ -243,10 +249,10 @@ function antigravityRequestNamesDeniedForgeTool(
 // rm, rmdir, unlink or find -delete, mirroring Claude's removal deny. An ID-only request carries
 // T3's tracked copy, which may be cut; a cut command counts as a removal, as one over the cap does.
 function antigravityRequestRunsRemoval(request: EffectAcpSchema.RequestPermissionRequest): boolean {
-  const commandLine = unknownRecord(request.toolCall.rawInput)?.CommandLine;
-  const command = typeof commandLine === "string" ? commandLine : (request.toolCall.title ?? "");
+  const rawInput = unknownRecord(request.toolCall.rawInput);
+  const command = antigravityCommandLine(rawInput) ?? request.toolCall.title ?? "";
   return (
-    (request.toolCall.kind === "execute" || typeof commandLine === "string") &&
+    (request.toolCall.kind === "execute" || typeof rawInput?.CommandLine === "string") &&
     (isCutAntigravityCommandLine(command) ||
       isCutAntigravityToolText(command) ||
       commandRunsRemoval(command))
