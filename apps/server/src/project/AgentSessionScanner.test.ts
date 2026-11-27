@@ -14,6 +14,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerSettings as ContractServerSettings,
+  type ServerSettingsError,
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -203,6 +204,124 @@ const codexRolloutLine = (cwd: string) =>
 const decodeImportSource = Schema.decodeUnknownSync(AgentSessionImportSource);
 
 const encodeTranscriptRecord = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+
+// The scanner tests run on a TestClock, so a bound on how long an import may take uses the real
+// clock for its own timer only; the import keeps the test's time.
+const IMPORT_BOUND_MS = 5_000;
+const withinRealTime = <A, E, R>(label: string, effect: Effect.Effect<A, E, R>) =>
+  Effect.raceFirst(
+    effect,
+    Effect.sleep(IMPORT_BOUND_MS).pipe(
+      TestClock.withLive,
+      Effect.andThen(Effect.die(new Error(`${label} did not settle in ${IMPORT_BOUND_MS} ms`))),
+    ),
+  );
+
+// A rewound Codex session: its newest rollout inherits the first part of an older rollout, and
+// the Codex title index names the thread.
+const writeRewoundCodexSession = Effect.fn("AgentSessionScanner.test.writeRewoundCodexSession")(
+  function* (codexHomePath: string, workspace: string, nowMs: number) {
+    const path = yield* Path.Path;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const threadId = "019a0000-0000-7000-8000-000000000001";
+    const rolloutId = "019a0000-0000-7000-8000-000000000002";
+    const sessionsDir = path.join(codexHomePath, "sessions", "2026", "08", "24");
+    const basePath = path.join(sessionsDir, `rollout-2026-08-24T10-00-00-${threadId}.jsonl`);
+    const childPath = path.join(
+      sessionsDir,
+      `rollout-2026-08-24T11-00-00-${threadId}_${rolloutId}.jsonl`,
+    );
+    const indexPath = path.join(codexHomePath, "session_index.jsonl");
+    const prompt = (message: string) =>
+      encodeTranscriptRecord({ type: "event_msg", payload: { type: "user_message", message } });
+    const reply = (text: string) =>
+      encodeTranscriptRecord({
+        type: "response_item",
+        payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] },
+      });
+    const keptHistory = [
+      encodeTranscriptRecord({
+        type: "session_meta",
+        payload: { id: threadId, cwd: workspace, history_mode: "paginated" },
+      }),
+      prompt("Keep the first request"),
+      reply("First reply"),
+    ]
+      .map((record) => `${record}\n`)
+      .join("");
+    yield* writeTranscript({
+      filePath: basePath,
+      contents: `${keptHistory}${prompt("Rewound request")}\n${reply("Rewound reply")}\n`,
+      mtimeMs: nowMs - 60_000,
+    });
+    yield* writeTranscript({
+      filePath: childPath,
+      contents: [
+        encodeTranscriptRecord({
+          type: "session_meta",
+          payload: {
+            id: threadId,
+            cwd: workspace,
+            history_mode: "paginated",
+            history_base: {
+              thread_id: threadId,
+              end_ordinal_exclusive: 3,
+              end_byte_offset: Buffer.byteLength(keptHistory),
+            },
+          },
+        }),
+        prompt("Ask again"),
+        reply("Final reply"),
+      ].join("\n"),
+      mtimeMs: nowMs,
+    });
+    yield* fileSystem.writeFileString(
+      indexPath,
+      encodeTranscriptRecord({ id: threadId, thread_name: "Indexed title" }) + "\n",
+    );
+    return { basePath, childPath, indexPath };
+  },
+);
+
+// Records every open, and runs `onRead` once, on the first read of `trigger` after it is armed.
+const makeTracedFileSystem = (
+  fileSystem: FileSystem.FileSystem,
+  opens: Array<string>,
+): {
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly arm: (trigger: string, onRead: Effect.Effect<void>) => void;
+} => {
+  let armed: { readonly trigger: string; onRead: Effect.Effect<void> | undefined } | undefined;
+  return {
+    arm: (trigger, onRead) => {
+      armed = { trigger, onRead };
+    },
+    fileSystem: FileSystem.FileSystem.of({
+      ...fileSystem,
+      open: (filePath, options) => {
+        opens.push(filePath);
+        return fileSystem.open(filePath, options).pipe(
+          Effect.map((file) =>
+            armed?.trigger === filePath
+              ? {
+                  ...file,
+                  stat: file.stat,
+                  readAlloc: (size: number) =>
+                    file.readAlloc(size).pipe(
+                      Effect.tap(() => {
+                        const onRead = armed?.onRead;
+                        if (armed !== undefined) armed.onRead = undefined;
+                        return onRead ?? Effect.void;
+                      }),
+                    ),
+                }
+              : file,
+          ),
+        );
+      },
+    }),
+  };
+};
 
 function makeRecordLimitTranscript(cwd: string, overflow: boolean): string {
   const records =
@@ -2487,6 +2606,86 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           },
         ]);
       }),
+    );
+
+    it.effect(
+      "opens no further Codex history file once Codex is turned off during an import read",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+          yield* TestClock.setTime(nowMs);
+          const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+          const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+          const workspace = yield* makeTempDir("t3code-workspace-");
+          const { basePath, childPath, indexPath } = yield* writeRewoundCodexSession(
+            codexHomePath,
+            workspace,
+            nowMs,
+          );
+
+          // Turns Codex off while `trigger` is being read; returns the files opened afterwards.
+          const importTurningOffDuring = (trigger: string | undefined) => {
+            const opens: Array<string> = [];
+            const traced = makeTracedFileSystem(fileSystem, opens);
+            let opensBeforeOff: number | undefined;
+            return Effect.gen(function* () {
+              const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+              const settings = yield* ServerSettings.ServerSettingsService;
+              yield* scanner.scan;
+              const turnOff: Effect.Effect<void, ServerSettingsError> = Effect.gen(function* () {
+                const current = yield* settings.getSettings;
+                const codex = ProviderInstanceId.make("codex");
+                const next = yield* settings.updateSettings({
+                  providerInstances: {
+                    ...current.providerInstances,
+                    [codex]: { ...current.providerInstances[codex]!, enabled: false },
+                  },
+                });
+                expect(next.providerInstances[codex]?.enabled).toBe(false);
+                opensBeforeOff = opens.length;
+              });
+              if (trigger !== undefined) traced.arm(trigger, turnOff.pipe(Effect.orDie));
+              opens.length = 0;
+              const outcomes = yield* withinRealTime(
+                "the import",
+                scanner.recentThreads(workspace).pipe(Stream.runCollect),
+              );
+              return {
+                outcomes: Array.from(outcomes),
+                opened: opens,
+                openedAfterOff: opensBeforeOff === undefined ? [] : opens.slice(opensBeforeOff),
+              };
+            }).pipe(
+              Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })),
+              Effect.provideService(FileSystem.FileSystem, traced.fileSystem),
+            );
+          };
+
+          // Control: untouched, the import opens the newest rollout, the rollout it inherits and the
+          // index, takes the index title, then reaches the older rollout as its own session.
+          const control = yield* importTurningOffDuring(undefined);
+          expect(control.opened).toEqual([childPath, basePath, indexPath, basePath]);
+          expect(control.outcomes).toContainEqual(
+            expect.objectContaining({
+              _tag: "Importable",
+              thread: expect.objectContaining({ title: "Indexed title" }),
+            }),
+          );
+
+          // Off while the newest rollout is read: neither the inherited rollout nor the index opens.
+          const duringPrimary = yield* importTurningOffDuring(childPath);
+          expect(duringPrimary.opened).toEqual([childPath]);
+          expect(duringPrimary.openedAfterOff).toEqual([]);
+          expect(duringPrimary.outcomes).toEqual([]);
+
+          // Off while the inherited rollout is read: the index does not open.
+          const duringInherited = yield* importTurningOffDuring(basePath);
+          expect(duringInherited.opened).toEqual([childPath, basePath]);
+          expect(duringInherited.openedAfterOff).toEqual([]);
+          expect(duringInherited.outcomes).toEqual([]);
+        }),
+      IMPORT_BOUND_MS * 4,
     );
 
     it.effect("excludes Codex subagents from discovery and the recent-thread budget", () =>

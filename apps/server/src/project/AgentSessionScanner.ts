@@ -25,8 +25,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Pull from "effect/Pull";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -62,6 +64,13 @@ class TranscriptParseError extends Schema.TaggedError<TranscriptParseError>()(
     return `Could not parse the transcript at ${this.filePath}.`;
   }
 }
+
+/** Privacy fork: the agent an import candidate belongs to is no longer read. */
+class ImportAccessRevoked extends Schema.TaggedError<ImportAccessRevoked>()("ImportAccessRevoked", {
+  filePath: Schema.String,
+}) {}
+
+const isImportAccessRevoked = Schema.is(ImportAccessRevoked);
 
 class CodexStateReadError extends Schema.TaggedError<CodexStateReadError>()("CodexStateReadError", {
   databasePath: Schema.String,
@@ -268,6 +277,15 @@ interface RawCandidate {
     readonly mtimeMs: number | null;
     readonly projectRoots?: ReadonlyArray<string> | undefined;
   }>;
+}
+
+/**
+ * Privacy fork: whose files an import opens, and whether that agent stopped being readable while
+ * the import ran. Inherited Codex rollouts carry their own owner and share the state.
+ */
+interface ImportAccess {
+  readonly owner: Pick<RawCandidate, "source" | "providerInstanceId" | "homePath">;
+  readonly state: { revoked: boolean };
 }
 
 interface TranscriptCandidate {
@@ -1350,6 +1368,7 @@ export const make = Effect.gen(function* () {
   });
 
   const readTranscript = Effect.fn("AgentSessionScanner.readTranscript")(function* (
+    access: ImportAccess,
     filePath: string,
     expected: ReturnType<typeof transcriptIdentity>,
     source: AgentSessionSource,
@@ -1368,7 +1387,7 @@ export const make = Effect.gen(function* () {
     }
 
     return yield* Effect.scoped(
-      fileSystem.open(filePath, { flag: "r" }).pipe(
+      openForImport(access, filePath).pipe(
         Effect.flatMap((file) =>
           Effect.gen(function* () {
             if (!sameTranscriptIdentity(expected, transcriptIdentity(filePath, yield* file.stat))) {
@@ -1493,20 +1512,22 @@ export const make = Effect.gen(function* () {
       ),
     ).pipe(
       Effect.catch((cause) =>
-        Effect.logWarning("Could not read imported transcript", { filePath, cause }).pipe(
-          Effect.as(null),
-        ),
+        isImportAccessRevoked(cause)
+          ? Effect.succeed(null)
+          : Effect.logWarning("Could not read imported transcript", { filePath, cause }).pipe(
+              Effect.as(null),
+            ),
       ),
     );
   });
 
   const readCodexThreadNames = Effect.fn("AgentSessionScanner.readCodexThreadNames")(function* (
-    homePath: string,
+    access: ImportAccess,
   ) {
-    const indexPath = path.join(homePath, "session_index.jsonl");
+    const indexPath = path.join(access.owner.homePath, "session_index.jsonl");
     return yield* Effect.scoped(
       Effect.gen(function* () {
-        const file = yield* fileSystem.open(indexPath, { flag: "r" });
+        const file = yield* openForImport(access, indexPath);
         const size = Number((yield* file.stat).size);
         const start = Math.max(0, size - MAX_CODEX_SESSION_INDEX_BYTES);
         yield* file.seek(BigInt(start), "start");
@@ -1941,6 +1962,58 @@ export const make = Effect.gen(function* () {
     return homes;
   });
 
+  // Privacy fork: an import candidate may come from an earlier scan, so its agent is checked
+  // against the current settings under the settings lock right before each of its files is
+  // opened; a settings change cannot land between the check and the open. Contents are read after
+  // the lock is released. A failed settings read counts as not readable.
+  const isReadableUnder = (
+    settings: Effect.Success<typeof serverSettings.getSettings>,
+    owner: ImportAccess["owner"],
+  ) =>
+    readableHomes(settings, owner.source).pipe(
+      Effect.map((homes) =>
+        homes.some(
+          (home) =>
+            home.providerInstanceId === owner.providerInstanceId &&
+            home.homePath === owner.homePath,
+        ),
+      ),
+    );
+  const readableNow = (owner: ImportAccess["owner"]) =>
+    serverSettings
+      .withSettingsSnapshot((settings) => isReadableUnder(settings, owner))
+      .pipe(Effect.orElseSucceed(() => false));
+  const openForImport = Effect.fn("AgentSessionScanner.openForImport")(function* (
+    access: ImportAccess,
+    filePath: string,
+  ): Effect.fn.Return<
+    FileSystem.File,
+    ImportAccessRevoked | PlatformError.PlatformError,
+    Scope.Scope
+  > {
+    const file = access.state.revoked
+      ? Option.none<FileSystem.File>()
+      : yield* serverSettings
+          .withSettingsSnapshot((settings) =>
+            Effect.gen(function* () {
+              if (!(yield* isReadableUnder(settings, access.owner))) {
+                return Option.none<FileSystem.File>();
+              }
+              return Option.some(yield* fileSystem.open(filePath, { flag: "r" }));
+            }),
+          )
+          .pipe(
+            Effect.catchTags({
+              ServerSettingsError: () => Effect.succeed(Option.none<FileSystem.File>()),
+            }),
+          );
+    if (Option.isNone(file)) {
+      access.state.revoked = true;
+      return yield* new ImportAccessRevoked({ filePath });
+    }
+    return file.value;
+  });
+
   const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* () {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-settings", cause })),
@@ -2241,7 +2314,10 @@ export const make = Effect.gen(function* () {
     let bytesRemaining = MAX_IMPORT_BYTES;
     const decompressionBudget = { bytesRemaining: MAX_IMPORT_BYTES };
     let transcriptsRemaining = MAX_IMPORT_TRANSCRIPTS;
-    const codexRolloutPaths = new Map<ProviderInstanceId, ReadonlyMap<string, string>>();
+    const codexRolloutPaths = new Map<
+      ProviderInstanceId,
+      ReadonlyMap<string, { readonly filePath: string; readonly owner: RawCandidate }>
+    >();
     const codexRolloutPath = (providerInstanceId: ProviderInstanceId, rolloutId: string) => {
       let paths = codexRolloutPaths.get(providerInstanceId);
       if (paths === undefined) {
@@ -2251,7 +2327,9 @@ export const make = Effect.gen(function* () {
               ? candidate.transcripts.flatMap((transcript) => {
                   const match = CODEX_ROLLOUT_ID_PATTERN.exec(transcript.filePath);
                   const id = match?.[2] ?? match?.[1];
-                  return id === undefined ? [] : [[id, transcript.filePath] as const];
+                  return id === undefined
+                    ? []
+                    : [[id, { filePath: transcript.filePath, owner: candidate }] as const];
                 })
               : [],
           ),
@@ -2263,17 +2341,19 @@ export const make = Effect.gen(function* () {
     // Reads the prefixes a rewound rollout inherits, oldest first. Without all of
     // them the rollout is imported on its own, as before.
     const readCodexHistoryBase = Effect.fn("AgentSessionScanner.readCodexHistoryBase")(function* (
-      providerInstanceId: ProviderInstanceId,
+      access: ImportAccess,
       records: ReadonlyArray<DecodedTranscriptRecord>,
       historyBytes: number,
     ) {
       const prefixes: Array<ReadonlyArray<DecodedTranscriptRecord>> = [];
       const visited = new Set<string>();
       for (let base = codexHistoryBase(records); base !== undefined;) {
-        const filePath = visited.has(base.thread_id)
+        const rollout = visited.has(base.thread_id)
           ? undefined
-          : codexRolloutPath(providerInstanceId, base.thread_id);
-        if (filePath === undefined) return null;
+          : codexRolloutPath(access.owner.providerInstanceId, base.thread_id);
+        if (rollout === undefined) return null;
+        const filePath = rollout.filePath;
+        const inheritedAccess: ImportAccess = { owner: rollout.owner, state: access.state };
         const compressed = isCompressedTranscript(filePath);
         if (
           base.end_byte_offset > (compressed ? decompressionBudget.bytesRemaining : bytesRemaining)
@@ -2281,10 +2361,15 @@ export const make = Effect.gen(function* () {
           return null;
         }
         visited.add(base.thread_id);
+        if (!(yield* readableNow(rollout.owner))) {
+          access.state.revoked = true;
+          return null;
+        }
         const stats = yield* statOption(filePath);
         if (Option.isNone(stats) || stats.value.type !== "File") return null;
         if (!compressed) bytesRemaining -= base.end_byte_offset;
         const inherited = yield* readTranscript(
+          inheritedAccess,
           filePath,
           transcriptIdentity(filePath, stats.value),
           "codex",
@@ -2299,35 +2384,13 @@ export const make = Effect.gen(function* () {
       }
       return prefixes.flat();
     });
-    // Privacy fork: the candidates may come from an earlier scan, so each one is checked against
-    // the current settings before any of its files is opened. An agent turned off, left out by
-    // the policy, removed or moved since then is not read.
-    let readableFor: { readonly instances: object; readonly keys: ReadonlySet<string> } | null =
-      null;
-    const readableKey = (source: string, instanceId: string, homePath: string) =>
-      `${source}\0${instanceId}\0${homePath}`;
-    const stillReadable = Effect.fn("AgentSessionScanner.stillReadable")(function* (
-      candidate: RawCandidate,
-    ) {
-      const settings = yield* serverSettings.getSettings.pipe(Effect.option);
-      if (Option.isNone(settings)) return false;
-      if (readableFor?.instances !== settings.value.providerInstances) {
-        const keys = new Set<string>();
-        for (const source of ["claudeAgent", "codex", "pi"] as const) {
-          for (const home of yield* readableHomes(settings.value, source)) {
-            keys.add(readableKey(source, home.providerInstanceId, home.homePath));
-          }
-        }
-        readableFor = { instances: settings.value.providerInstances, keys };
-      }
-      return readableFor.keys.has(
-        readableKey(candidate.source, candidate.providerInstanceId, candidate.homePath),
-      );
-    });
     return Stream.fromIteratorSucceed(eligibleTranscripts.values(), 1).pipe(
       Stream.mapEffect(({ candidate, transcript }) =>
         Effect.gen(function* () {
-          if (!(yield* stillReadable(candidate))) return Option.none<AgentSessionRecentThread>();
+          // Privacy fork: see openForImport. A candidate whose agent stops being readable is
+          // dropped, like one that was not readable to begin with.
+          const access: ImportAccess = { owner: candidate, state: { revoked: false } };
+          if (!(yield* readableNow(candidate))) return Option.none<AgentSessionRecentThread>();
           const completed = completedByFile.get(
             `${candidate.providerInstanceId}\0${transcript.filePath}`,
           );
@@ -2363,11 +2426,13 @@ export const make = Effect.gen(function* () {
           }
           bytesRemaining -= identity.size;
           const snapshot = yield* readTranscript(
+            access,
             transcript.filePath,
             identity,
             candidate.source,
             decompressionBudget,
           );
+          if (access.state.revoked) return Option.none<AgentSessionRecentThread>();
           if (snapshot === null) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
@@ -2386,12 +2451,9 @@ export const make = Effect.gen(function* () {
 
           const inheritedRecords =
             candidate.source === "codex"
-              ? yield* readCodexHistoryBase(
-                  candidate.providerInstanceId,
-                  snapshot.records,
-                  snapshot.historyBytes,
-                )
+              ? yield* readCodexHistoryBase(access, snapshot.records, snapshot.historyBytes)
               : null;
+          if (access.state.revoked) return Option.none<AgentSessionRecentThread>();
           const parsedThread = parseAgentSessionRecords(
             {
               source: candidate.source,
@@ -2425,10 +2487,10 @@ export const make = Effect.gen(function* () {
           transcriptsRemaining -= 1;
           let savedTitle: string | undefined;
           if (candidate.source === "codex") {
-            const names =
-              codexThreadNamesByHome.get(candidate.homePath) ??
-              (yield* readCodexThreadNames(candidate.homePath));
-            codexThreadNamesByHome.set(candidate.homePath, names);
+            const cachedNames = codexThreadNamesByHome.get(candidate.homePath);
+            const names = cachedNames ?? (yield* readCodexThreadNames(access));
+            if (access.state.revoked) return Option.none<AgentSessionRecentThread>();
+            if (cachedNames === undefined) codexThreadNamesByHome.set(candidate.homePath, names);
             savedTitle = names.get(parsedThread.providerSessionId);
           }
 
@@ -2442,6 +2504,8 @@ export const make = Effect.gen(function* () {
           if (importedSessions.has(sessionKey)) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Duplicate", source });
           }
+          // Nothing read for an agent turned off during the import is handed on.
+          if (!(yield* readableNow(candidate))) return Option.none<AgentSessionRecentThread>();
           importedSessions.add(sessionKey);
           return Option.some<AgentSessionRecentThread>({
             _tag: "Importable",
