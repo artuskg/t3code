@@ -13029,5 +13029,7 @@
       "v": "v"
     },
     " more in Linked items"
-  ]
+  ],
+  "ca7a5cf993427034": "This app doesn't install updates. Update through your own release pipeline.",
+  "83c823cee2301835": "T3 Code v{version} is out upstream. Our privacy build follows through T3 Maintenance."
 }
