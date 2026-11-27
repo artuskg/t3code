@@ -20,6 +20,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -216,6 +217,7 @@ const withinRealTime = <A, E, R>(label: string, effect: Effect.Effect<A, E, R>) 
       Effect.andThen(Effect.die(new Error(`${label} did not settle in ${IMPORT_BOUND_MS} ms`))),
     ),
   );
+const realPause = (ms: number) => Effect.sleep(ms).pipe(TestClock.withLive);
 
 // A rewound Codex session: its newest rollout inherits the first part of an older rollout, and
 // the Codex title index names the thread.
@@ -2686,6 +2688,80 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           expect(duringInherited.outcomes).toEqual([]);
         }),
       IMPORT_BOUND_MS * 4,
+    );
+
+    it.effect(
+      "a settings update waiting with an import on the settings lock neither deadlocks nor lets the import read past it",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+          yield* TestClock.setTime(nowMs);
+          const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+          const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+          const workspace = yield* makeTempDir("t3code-workspace-");
+          yield* writeRewoundCodexSession(codexHomePath, workspace, nowMs);
+          const opens: Array<string> = [];
+          const traced = makeTracedFileSystem(fileSystem, opens);
+
+          const result = yield* Effect.gen(function* () {
+            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+            const settings = yield* ServerSettings.ServerSettingsService;
+            yield* scanner.scan;
+            opens.length = 0;
+
+            // Hold the settings lock, so the import has to wait for it.
+            const holding = yield* Deferred.make<void>();
+            const release = yield* Deferred.make<void>();
+            const holder = yield* settings
+              .withSettingsSnapshot(() =>
+                Deferred.succeed(holding, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              )
+              .pipe(Effect.forkChild);
+            yield* Deferred.await(holding);
+            const importing = yield* scanner
+              .recentThreads(workspace)
+              .pipe(Stream.runCollect, Effect.forkChild);
+            yield* realPause(50);
+            expect(opens).toEqual([]);
+
+            // A settings update queues behind the same lock, then the lock is released.
+            let opensBeforeOff: number | undefined;
+            const codex = ProviderInstanceId.make("codex");
+            const updating = yield* Effect.gen(function* () {
+              const current = yield* settings.getSettings;
+              const next = yield* settings.updateSettings({
+                providerInstances: {
+                  ...current.providerInstances,
+                  [codex]: { ...current.providerInstances[codex]!, enabled: false },
+                },
+              });
+              opensBeforeOff = opens.length;
+              return next.providerInstances[codex]?.enabled;
+            }).pipe(Effect.forkChild);
+            yield* realPause(50);
+            yield* Deferred.succeed(release, undefined);
+
+            return yield* withinRealTime(
+              "the import and the settings update",
+              Effect.all([Fiber.join(importing), Fiber.join(updating), Fiber.join(holder)]),
+            ).pipe(
+              Effect.map(([outcomes, enabled]) => ({
+                outcomes: Array.from(outcomes),
+                enabled,
+                openedAfterOff: opensBeforeOff === undefined ? [] : opens.slice(opensBeforeOff),
+              })),
+            );
+          }).pipe(
+            Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })),
+            Effect.provideService(FileSystem.FileSystem, traced.fileSystem),
+          );
+
+          expect(result.enabled).toBe(false);
+          // Whichever got the lock first, nothing of Codex is opened once the update has landed.
+          expect(result.openedAfterOff).toEqual([]);
+        }),
+      IMPORT_BOUND_MS * 2,
     );
 
     it.effect("excludes Codex subagents from discovery and the recent-thread budget", () =>
