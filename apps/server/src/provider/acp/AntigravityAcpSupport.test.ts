@@ -255,6 +255,23 @@ describe("Antigravity Auto", () => {
     );
   });
 
+  it.each([
+    ["an empty", ""],
+    ["a blank", " \n\t"],
+  ])("checks the title when the tracked CommandLine is %s string", (_name, CommandLine) => {
+    for (const runtimeMode of ["auto", "full-access"] as const) {
+      const policy = { runtimeMode, cwd: null };
+      const cutTitle = trackedRequest({ CommandLine }, `rm -rf data ${"a".repeat(8_100)}`);
+      expect(antigravityPermissionDisposition(policy, cutTitle)).toBe("deny");
+      expect(
+        antigravityPermissionDisposition(policy, trackedRequest({ CommandLine }, "rm -rf data")),
+      ).toBe("deny");
+      expect(
+        antigravityPermissionDisposition(policy, trackedRequest({ CommandLine }, "ls -la")),
+      ).toBe("allow");
+    }
+  });
+
   it.each([{ type: "readOnly" }, { type: "workspaceWrite", writableRoots: [] }])(
     "keeps the $type sandbox's denials in Auto",
     (sandboxPolicy) => {
