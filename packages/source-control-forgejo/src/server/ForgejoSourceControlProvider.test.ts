@@ -1926,6 +1926,62 @@ it.effect("asks gt for the SSH alias of every server that is not named after the
   );
 });
 
+// Privacy fork: passive discovery never asks gt to check a credential against its server.
+it.effect("discovers a gt login without an authenticated verification", () => {
+  const authArgs: Array<ReadonlyArray<string>> = [];
+  return Effect.gen(function* () {
+    const cli = yield* ForgejoCli.make;
+    const spec = yield* ForgejoSourceControlProvider.makeDiscovery.pipe(
+      Effect.provideService(ForgejoCli.ForgejoCli, cli),
+    );
+    assert.strictEqual(spec.type, "managed-cli");
+    if (spec.type !== "managed-cli") return;
+    const probed = yield* spec.probe("/repo");
+    assert.isNotEmpty(authArgs);
+    for (const args of authArgs) assert.notInclude(args, "--verify");
+    assert.strictEqual(probed.auth.status, "authenticated");
+    assert.deepStrictEqual(probed.auth.account, Option.some("maria"));
+  }).pipe(
+    Effect.provideService(HostProcess.HomeDirectory, "/home/maria"),
+    Effect.provideService(SpawnExecutableResolution, (command) =>
+      command === "gt" ? onPath(command) : undefined,
+    ),
+    Effect.provideService(
+      FileSystem.FileSystem,
+      FileSystem.makeNoop({ exists: () => Effect.succeed(false) }),
+    ),
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make(() => {
+        throw new Error("discovery makes no HTTP request");
+      }),
+    ),
+    Effect.provide(
+      TestSourceControlHost.layer({
+        process: {
+          run: (input) => {
+            if (input.command === "git")
+              return Effect.succeed(
+                processOutput("", { exitCode: ChildProcessSpawner.ExitCode(2) }),
+              );
+            if (input.args[0] === "auth") authArgs.push(input.args);
+            // Without --verify, gt reports stored accounts with no verified field.
+            return Effect.succeed(
+              processOutput(
+                input.args[0] === "version"
+                  ? "gt version 2.0.0 (2026-11-18)"
+                  : encodeJson([
+                      { host: "http://forgejo.local:3000", user: "maria", active: true },
+                    ]),
+              ),
+            );
+          },
+        },
+      }),
+    ),
+  );
+});
+
 it.effect("sends a repository named without its server where Settings says it goes", () => {
   const three = "http://forgejo.local:3000";
   const four = "http://forgejo.local:4000";

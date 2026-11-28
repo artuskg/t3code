@@ -55,12 +55,14 @@ function gtAuth(input: SourceControlAuthProbeInput, defaultHost?: string) {
       accounts[0]);
   return account
     ? providerAuth({
-        status: account.verified
-          ? "authenticated"
-          : // gt prints this for a server that did not answer, never for a rejected token.
-            account.error?.startsWith("cannot reach")
-            ? "unknown"
-            : "unauthenticated",
+        // Unverified (no --verify), a stored account without an error counts as signed in.
+        status:
+          (account.verified ?? !account.error)
+            ? "authenticated"
+            : // gt prints this for a server that did not answer, never for a rejected token.
+              account.error?.startsWith("cannot reach")
+              ? "unknown"
+              : "unauthenticated",
         account: account.user,
         host: ForgejoCli.parseForgejoRemote(account.host)?.host,
         detail: account.error ?? undefined,
@@ -79,13 +81,9 @@ export const discovery = {
   // Graphite's CLI is also `gt`; it answers `--version` but rejects the `version` command.
   versionArgs: ["version"],
   rejectedVersionMeansMissing: true,
-  authArgs: [
-    "auth",
-    "status",
-    "--verify",
-    "--json",
-    `${ForgejoCli.GT_ACCOUNT_FIELDS},verified,error`,
-  ],
+  // Privacy fork: no --verify, so passive discovery sends no credential to any server; gt then
+  // lists stored accounts only. Explicit, host-scoped actions authenticate when they run.
+  authArgs: ["auth", "status", "--json", `${ForgejoCli.GT_ACCOUNT_FIELDS},verified,error`],
   remoteRefinementArgs: () => ["auth", "status", "--json", ForgejoCli.GT_ACCOUNT_FIELDS],
   parseAuth: (input) => gtAuth(input),
   refineUnknownRemote: (input) => {
