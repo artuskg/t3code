@@ -89,11 +89,16 @@ const layer = Layer.mergeAll(
   Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, openCode2Runtime),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, enabled = true) =>
+const create = (
+  config: Partial<OpenCodeSettings>,
+  http: HttpClient.HttpClient,
+  enabled = true,
+  environment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = [],
+) =>
   OpenCodeDriver.create({
     instanceId: ProviderInstanceId.make("opencode-test"),
     displayName: undefined,
-    environment: [],
+    environment,
     enabled,
     config: { ...OpenCodeDriver.defaultConfig(), ...config },
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
@@ -1237,6 +1242,9 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         const instance = yield* create(
           { serverUrl: "https://remote.example", serverPassword: "secret" },
           server,
+          true,
+          // Privacy fork: the OpenCode 2 usage probe needs the sign-in opt-in.
+          [{ name: "T3CODE_READ_AGENT_SIGN_INS", sensitive: false, value: "1" }],
         );
         const [snapshot] = Array.from(
           yield* instance.snapshot.streamChanges.pipe(
@@ -1254,6 +1262,40 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           assert.deepStrictEqual(snapshot?.usageLimits?.windows, []);
         }
       }),
+  );
+
+  // Privacy fork: the OpenCode 2 server asks opencode.ai with the user's sign-in, so it is opt-in.
+  it.effect.each([
+    { optIn: false, reads: 0 },
+    { optIn: true, reads: 1 },
+  ])("reads OpenCode 2 workspace usage only with the sign-in opt-in ($optIn)", (scenario) =>
+    Effect.gen(function* () {
+      const replay = replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret");
+      let usageReads = 0;
+      const server = HttpClient.make((request) => {
+        if (new URL(request.url).pathname === "/api/experimental/usage/limits") usageReads += 1;
+        return replay.execute(request);
+      });
+      const optIn = { name: "T3CODE_READ_AGENT_SIGN_INS", sensitive: false, value: "1" };
+      const instance = yield* create(
+        { serverUrl: "https://remote.example", serverPassword: "secret" },
+        server,
+        true,
+        scenario.optIn ? [optIn] : [],
+      );
+      const [snapshot] = Array.from(
+        yield* instance.snapshot.streamChanges.pipe(
+          Stream.filter((entry) => entry.usageLimits !== undefined),
+          Stream.take(1),
+          Stream.runCollect,
+        ),
+      );
+      assert.strictEqual(usageReads > 0 ? 1 : 0, scenario.reads);
+      if (!scenario.optIn) {
+        assert.strictEqual(snapshot?.usageLimits?.unavailable?.reason, "unsupported");
+        assert.include(snapshot?.usageLimits?.unavailable?.message, "T3CODE_READ_AGENT_SIGN_INS");
+      }
+    }),
   );
 
   it.effect.each(

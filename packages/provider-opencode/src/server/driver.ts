@@ -39,6 +39,10 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
+import {
+  agentSignInReadsAllowed,
+  signInReadsOffLimits,
+} from "@t3tools/provider-core/server/usageLimits";
 import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
 import {
   checkOpenCodeProviderStatus,
@@ -574,6 +578,9 @@ export const OpenCodeDriver: ProviderDriver<
     let unsupportedUsageVersion: string | undefined;
     const checkUsageLimits = Effect.gen(function* () {
       if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
+      // Privacy fork: the OpenCode 2 server reads its sign-in for opencode.ai, so it needs the opt-in.
+      if (!agentSignInReadsAllowed(processEnv))
+        return signInReadsOffLimits(DateTime.formatIso(yield* DateTime.now));
       const runtime = yield* runtimeProbe.get;
       if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
         return yield* legacyUsageLimits;
