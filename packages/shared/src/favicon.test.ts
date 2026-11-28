@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { faviconUrlForOrigin, toolActivityFaviconUrl } from "./favicon.ts";
+import { faviconUrlForOrigin, toolActivityFaviconUrl, toolActivityLogoUrl } from "./favicon.ts";
 
 describe("faviconUrlForOrigin", () => {
   // Fork: no Google favicon lookup, even for a public host.
@@ -48,5 +48,21 @@ describe("toolActivityFaviconUrl", () => {
         "dark",
       ),
     ).toBeNull();
+  });
+});
+
+describe("toolActivityLogoUrl", () => {
+  // Fork: a provider's themed tool logo (for example an s2 favicon URL) is never fetched remotely.
+  it("shows only an inline themed logo, never a remote URL", () => {
+    const inline = "data:image/png;base64,iVBORw0KGgo=";
+    const remote = "https://www.google.com/s2/favicons?domain=example.com";
+    for (const appearance of ["light", "dark"] as const) {
+      expect(toolActivityLogoUrl({ logoUrl: remote, logoUrlDark: remote }, appearance)).toBeNull();
+      expect(toolActivityLogoUrl({ logoUrl: inline, logoUrlDark: remote }, appearance)).toBe(
+        inline,
+      );
+    }
+    expect(toolActivityLogoUrl({ logoUrl: remote, logoUrlDark: inline }, "dark")).toBe(inline);
+    expect(toolActivityLogoUrl({ logoUrl: remote, logoUrlDark: inline }, "light")).toBeNull();
   });
 });

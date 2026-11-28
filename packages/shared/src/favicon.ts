@@ -28,6 +28,17 @@ export function toolActivityFaviconUrl(
   );
 }
 
+/** Fork: a provider's themed tool logo is shown only when inline, like the favicons above. */
+export function toolActivityLogoUrl(
+  icon: { readonly logoUrl: string; readonly logoUrlDark?: string | undefined },
+  appearance: "light" | "dark",
+): string | null {
+  return (
+    (appearance === "dark" ? inlineFaviconUrl(icon.logoUrlDark) : null) ??
+    inlineFaviconUrl(icon.logoUrl)
+  );
+}
+
 // Fork: no third-party favicon service; it saw every hostname a chat or preview showed.
 // Callers fall back to a captured favicon or a generic icon.
 export function faviconUrlForOrigin(_rawUrl: string | null | undefined, _size = 32): string | null {

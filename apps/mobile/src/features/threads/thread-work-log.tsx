@@ -58,7 +58,7 @@ import * as DateTime from "effect/DateTime";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
+import { toolActivityFaviconUrl, toolActivityLogoUrl } from "@t3tools/shared/favicon";
 import { isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import { highlightCommand, type HighlightedLines, withTokenStarts } from "../../lib/highlights";
@@ -1588,11 +1588,8 @@ function ToolActivityIconView(props: {
     );
   }
   if (props.icon._tag === "themed-logo") {
-    const source =
-      props.themeAppearance === "dark"
-        ? (props.icon.logoUrlDark ?? props.icon.logoUrl)
-        : props.icon.logoUrl;
-    return (
+    const source = toolActivityLogoUrl(props.icon, props.themeAppearance);
+    return source ? (
       <ToolActivityImage
         key={source}
         source={source}
@@ -1600,6 +1597,8 @@ function ToolActivityIconView(props: {
         color={props.fallbackColor}
         themeAppearance={props.themeAppearance}
       />
+    ) : (
+      <WorkLogIcon icon={props.fallback} color={props.fallbackColor} />
     );
   }
   return (
