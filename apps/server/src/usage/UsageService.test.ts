@@ -2694,52 +2694,108 @@ describe("UsageService", () => {
     }),
   );
 
-  it.effect("keeps Antigravity history from a removed instance's T3-managed profile", () =>
+  // sha256 of each instance id, the key of its T3-managed Antigravity profile.
+  const ANTIGRAVITY_PROFILE_KEYS: Readonly<Record<string, string>> = {
+    antigravity: "ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32",
+    "antigravity-2": "97f81140feefaccf1e7435718682af520bf6d1a03bfba6ea2eed5c2cabf8be73",
+    "antigravity-on": "52621838d584e56ba273dd2052235094f385539bae3101b118b822a883868cc2",
+    "antigravity-off": "3763c8502a05a62b5c62f35bd5500772f04140f004ccc072f2c5e4d1409a7478",
+  };
+  // Privacy fork: Usage reads only the T3-managed Antigravity profiles of eligible instances
+  // (enabled and allowed by managed policy), never a removed instance's profile.
+  it.effect.each([
+    { name: "a removed instance", profiles: ["antigravity-2"], read: [] },
+    { name: "an instance that is off", profiles: ["antigravity"], read: [], off: true },
+    { name: "a policy-excluded driver", profiles: ["antigravity"], read: [], policy: true },
+    {
+      name: "a mixed list",
+      profiles: ["antigravity-on", "antigravity-off"],
+      read: ["antigravity-on"],
+    },
+  ])("reads Antigravity managed profiles only of eligible instances: $name", (scenario) =>
     Effect.gen(function* () {
       const { settings, home } = yield* setup;
-      const prefix = "usage-service-antigravity-removed-profile-test";
+      const prefix = `usage-service-antigravity-eligible-${scenario.profiles.join("-")}`;
       const stateDir = NodePath.join(home, prefix, "userdata");
-      const conversations = NodePath.join(
-        stateDir,
-        "providers",
-        "antigravity",
-        // sha256("antigravity-2"), a profile whose instance is no longer in providerInstances.
-        "97f81140feefaccf1e7435718682af520bf6d1a03bfba6ea2eed5c2cabf8be73",
-        "antigravity-acp",
-        "conversations",
+      const conversationsOf = (instanceId: string) =>
+        NodePath.join(
+          stateDir,
+          "providers",
+          "antigravity",
+          ANTIGRAVITY_PROFILE_KEYS[instanceId] ?? instanceId,
+          "antigravity-acp",
+          "conversations",
+        );
+      for (const instanceId of scenario.profiles) {
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(conversationsOf(instanceId), { recursive: true });
+          const db = new NodeSqlite.DatabaseSync(
+            NodePath.join(conversationsOf(instanceId), "profile.db"),
+          );
+          try {
+            db.exec("CREATE TABLE steps (idx INTEGER, metadata BLOB)");
+            // Step protobuf: 100 input tokens, 7 output tokens, and 2026-08-01T10:00Z.
+            const metadata = new Uint8Array([
+              0x4a,
+              4,
+              0x10,
+              100,
+              0x18,
+              7,
+              ...Buffer.from("420608a087b7d306", "hex"),
+            ]);
+            db.prepare("INSERT INTO steps VALUES (?, ?)").run(0, metadata);
+          } finally {
+            db.close();
+          }
+        });
+      }
+      const antigravity = ProviderDriverKind.make("antigravity");
+      const providerInstances = {
+        ...settings.providerInstances,
+        ...(scenario.off ? { antigravity: { driver: antigravity, enabled: false } } : {}),
+        ...(scenario.read.length > 0
+          ? {
+              "antigravity-on": { driver: antigravity, enabled: true },
+              "antigravity-off": { driver: antigravity, enabled: false },
+            }
+          : {}),
+      };
+      const summary = yield* UsageService.make.pipe(
+        Effect.flatMap((service) => service.readSummary(WINDOW)),
+        Effect.provide(
+          layerService({
+            prefix,
+            home,
+            settings: { ...settings, providerInstances },
+            ...(scenario.policy
+              ? {
+                  managedPolicy: {
+                    organization: "Example",
+                    lockedSettings: [],
+                    limits: { providers: { allowedDrivers: [ProviderDriverKind.make("codex")] } },
+                  },
+                }
+              : {}),
+          }),
+        ),
       );
-      yield* Effect.promise(async () => {
-        await NodeFSP.mkdir(conversations, { recursive: true });
-        const db = new NodeSqlite.DatabaseSync(NodePath.join(conversations, "profile.db"));
-        try {
-          db.exec("CREATE TABLE steps (idx INTEGER, metadata BLOB)");
-          // Step protobuf: 100 input tokens, 7 output tokens, and 2026-08-01T10:00Z.
-          const metadata = new Uint8Array([
-            0x4a,
-            4,
-            0x10,
-            100,
-            0x18,
-            7,
-            ...Buffer.from("420608a087b7d306", "hex"),
-          ]);
-          db.prepare("INSERT INTO steps VALUES (?, ?)").run(0, metadata);
-        } finally {
-          db.close();
-        }
-      });
-      yield* Effect.gen(function* () {
-        assert.notProperty(settings.providerInstances, "antigravity-2");
-        const service = yield* UsageService.make;
-        const summary = yield* service.readSummary(WINDOW);
-        const root = yield* Effect.promise(() => NodeFSP.realpath(conversations));
+      for (const instanceId of scenario.profiles) {
+        const root = yield* Effect.promise(() => NodeFSP.realpath(conversationsOf(instanceId)));
+        const read = (scenario.read as ReadonlyArray<string>).includes(instanceId);
+        assert.strictEqual(
+          summary.sources.some((source) => source.fingerprint.resolvedHomePath === root),
+          read,
+          instanceId,
+        );
         assert.strictEqual(
           summary.buckets
             .filter((bucket) => bucket.provider === "antigravity" && bucket.sourcePath === root)
             .reduce((sum, bucket) => sum + bucket.totals.outputTokens, 0),
-          7,
+          read ? 7 : 0,
+          instanceId,
         );
-      }).pipe(Effect.provide(layerService({ prefix, home, settings })));
+      }
     }),
   );
 
