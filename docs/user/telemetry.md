@@ -35,7 +35,7 @@ Approval cards show exact payloads (expected/actual/workaround, turn outline wit
 
 ## Agent activity for mobile notifications
 
-**Settings → Sharing & access → Publish agent activity** sends project/thread titles, model names, and turn status to the T3 Connect relay for [mobile notifications and live activities](./mobile-notifications.md). This is independent of telemetry—turn it off directly on the host if you don't want it.
+**Settings → Sharing & access → Publish agent activity** sends turn status to the T3 Connect relay for [mobile notifications and live activities](./mobile-notifications.md). In this privacy build it sends generic labels, not your project or thread titles or model names: the project is "T3 Code", the thread title is the status headline (for example the phase of the turn), and the model is "Agent", plus the IDs that open the thread. This is independent of telemetry—turn it off directly on the host if you don't want it.
 
 ## Export diagnostics to your own OpenTelemetry receiver
 
