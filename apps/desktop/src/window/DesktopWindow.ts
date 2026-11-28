@@ -1046,9 +1046,15 @@ export const make = Effect.gen(function* () {
         return;
       firstRevealComplete = true;
       pendingMainReveals.delete(window);
-      window.webContents.setBackgroundThrottling(true);
       if (persistedSettings.mainWindowMaximized) window.maximize();
       yield* electronWindow.reveal(window);
+      // macOS may refuse to activate an app launched behind another (e.g. a TCC alert); a throttled
+      // never-focused window stops painting and keeps showing the boot shell until clicked.
+      const throttle = () => {
+        if (!window.isDestroyed()) window.webContents.setBackgroundThrottling(true);
+      };
+      if (window.isFocused()) throttle();
+      else window.once("focus", throttle);
       yield* dismissConnectingSplash;
     });
     pendingMainReveals.set(window, revealWhenReady);

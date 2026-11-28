@@ -121,6 +121,7 @@ function makeFakeBrowserWindow() {
     isFullScreen: vi.fn(() => false),
     isMaximized: vi.fn(() => false),
     isMinimized: vi.fn(() => false),
+    isFocused: vi.fn(() => true),
     isVisible: vi.fn(() => true),
     loadURL: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()),
     maximize: vi.fn(),
@@ -150,6 +151,7 @@ function makeFakeBrowserWindow() {
     isFullScreen: window.isFullScreen,
     isMaximized: window.isMaximized,
     isMinimized: window.isMinimized,
+    isFocused: window.isFocused,
     loadURL: window.loadURL,
     maximize: window.maximize,
     openDevTools: webContents.openDevTools,
@@ -682,6 +684,43 @@ describe("DesktopWindow", () => {
                 reveal();
                 painted.resolve();
               },
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each([true, false] as const)(
+    "throttles the revealed main window only once it has focus (focused at reveal: %s)",
+    (focusedAtReveal) =>
+      Effect.gen(function* () {
+        const fake = makeFakeBrowserWindow();
+        fake.isFocused.mockReturnValue(focusedAtReveal);
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const revealed = Promise.withResolvers<void>();
+        yield* Effect.gen(function* () {
+          const windows = yield* DesktopWindow.DesktopWindow;
+          yield* windows.ensureMain;
+          fake.windowListeners.get("ready-to-show")?.();
+          yield* Effect.promise(() => revealed.promise);
+          yield* windows.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          // An app macOS did not activate keeps painting past the boot shell until focused.
+          assert.deepEqual(
+            fake.setBackgroundThrottling.mock.calls,
+            focusedAtReveal ? [[true]] : [],
+          );
+          if (!focusedAtReveal) {
+            fake.windowListeners.get("focus")?.();
+            assert.deepEqual(fake.setBackgroundThrottling.mock.calls, [[true]]);
+          }
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              window: fake.window,
+              createCount,
+              mainWindow,
+              onReveal: () => revealed.resolve(),
             }),
           ),
         );
