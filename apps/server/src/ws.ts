@@ -291,6 +291,7 @@ import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import { explicitSourceControlAction } from "@t3tools/source-control-core/server/discovery";
 import { isNetworkPath } from "@t3tools/shared/path";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
@@ -1631,6 +1632,9 @@ export const layerWsRpc = (
       const withPullRequestViewer = pullRequests.withRoutingCredential;
       // The panel's reads for a pull request the user opened go out during a rate-limit pause.
       const openedPullRequestRead = Effect.provideService(SourceControlRateLimit.Interactive, true);
+      // Privacy fork: only these actions, which the user starts for one host, may ask a host CLI
+      // such as gt or fj which server a remote belongs to.
+      const userAction = explicitSourceControlAction;
       const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
       const sessions = yield* SessionStore.SessionStore;
       const processDiagnostics = yield* ProcessDiagnostics.ProcessDiagnostics;
@@ -2975,7 +2979,7 @@ export const layerWsRpc = (
         [WS_METHODS.pullRequestsSetFilesViewed]: (input) =>
           withPullRequestViewer(input, pullRequests.setFilesViewed(input)),
         [WS_METHODS.pullRequestsRunAction]: (input) =>
-          withPullRequestViewer(input, pullRequests.runAction(input)).pipe(
+          withPullRequestViewer(input, userAction(pullRequests.runAction(input))).pipe(
             Effect.tap(() =>
               resolvePullRequestSyncKey(input).pipe(
                 Effect.flatMap((key) =>
@@ -2985,19 +2989,19 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.pullRequestsUpdate]: (input) =>
-          withPullRequestViewer(input, pullRequests.update(input)),
+          withPullRequestViewer(input, userAction(pullRequests.update(input))),
         [WS_METHODS.pullRequestsComment]: (input) =>
-          withPullRequestViewer(input, pullRequests.comment(input)),
+          withPullRequestViewer(input, userAction(pullRequests.comment(input))),
         [WS_METHODS.pullRequestsUpdateComment]: (input) =>
-          withPullRequestViewer(input, pullRequests.updateComment(input)),
+          withPullRequestViewer(input, userAction(pullRequests.updateComment(input))),
         [WS_METHODS.pullRequestsSubmitReview]: (input) =>
-          withPullRequestViewer(input, pullRequests.submitReview(input)),
+          withPullRequestViewer(input, userAction(pullRequests.submitReview(input))),
         [WS_METHODS.pullRequestsReplyToThread]: (input) =>
-          withPullRequestViewer(input, pullRequests.replyToThread(input)),
+          withPullRequestViewer(input, userAction(pullRequests.replyToThread(input))),
         [WS_METHODS.pullRequestsSetThreadResolution]: (input) =>
-          withPullRequestViewer(input, pullRequests.setThreadResolution(input)),
+          withPullRequestViewer(input, userAction(pullRequests.setThreadResolution(input))),
         [WS_METHODS.pullRequestsSetReaction]: (input) =>
-          withPullRequestViewer(input, pullRequests.setReaction(input)),
+          withPullRequestViewer(input, userAction(pullRequests.setReaction(input))),
         [WS_METHODS.pullRequestsReportState]: (input) => pullRequests.reportState(input),
         [WS_METHODS.pullRequestsInvalidate]: (input) =>
           pullRequests
@@ -3019,15 +3023,15 @@ export const layerWsRpc = (
         [WS_METHODS.pullRequestsReviewerCandidates]: (input) =>
           withPullRequestViewer(input, pullRequests.reviewerCandidates(input)),
         [WS_METHODS.pullRequestsRequestReviewers]: (input) =>
-          withPullRequestViewer(input, pullRequests.requestReviewers(input)),
+          withPullRequestViewer(input, userAction(pullRequests.requestReviewers(input))),
         [WS_METHODS.pullRequestsLabelCandidates]: (input) =>
           withPullRequestViewer(input, pullRequests.labelCandidates(input)),
         [WS_METHODS.pullRequestsSetLabels]: (input) =>
-          withPullRequestViewer(input, pullRequests.setLabels(input)),
+          withPullRequestViewer(input, userAction(pullRequests.setLabels(input))),
         [WS_METHODS.sourceControlLookupRepository]: (input) =>
-          sourceControlRepositories.lookupRepository(input),
+          userAction(sourceControlRepositories.lookupRepository(input)),
         [WS_METHODS.sourceControlCloneRepository]: (input) =>
-          sourceControlRepositories.cloneRepository(input),
+          userAction(sourceControlRepositories.cloneRepository(input)),
         [WS_METHODS.sourceControlSignInStart]: (input) => sourceControlSignIn.start(input),
         [WS_METHODS.sourceControlSignInWait]: (input) => sourceControlSignIn.wait(input),
         [WS_METHODS.sourceControlSignInCancel]: (input) => sourceControlSignIn.cancel(input),
@@ -3100,7 +3104,7 @@ export const layerWsRpc = (
           projectCloneTracker.retry(input.projectId).pipe(Effect.map((applied) => ({ applied }))),
         [WS_METHODS.subscribeProjectClones]: () => projectCloneTracker.stream,
         [WS_METHODS.sourceControlPublishRepository]: (input) =>
-          sourceControlRepositories.publishRepository(input).pipe(
+          userAction(sourceControlRepositories.publishRepository(input)).pipe(
             // A failed push still leaves the new remote added.
             Effect.ensuring(
               repositoryIdentityResolver
@@ -3331,58 +3335,56 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.gitRunStackedAction]: (input) =>
           Stream.callback<GitActionProgressEvent, GitManagerServiceError>((queue) =>
-            gitWorkflow
-              .runStackedAction(input, {
+            userAction(
+              gitWorkflow.runStackedAction(input, {
                 actionId: input.actionId,
                 progressReporter: {
                   publish: (event) => Queue.offer(queue, event).pipe(Effect.asVoid),
                 },
-              })
-              .pipe(
-                Effect.matchCauseEffect({
-                  // Earlier steps (branch, commit) may have landed before the failing one.
-                  onFailure: (cause) =>
-                    refreshGitStatus(input.cwd).pipe(Effect.andThen(Queue.failCause(queue, cause))),
-                  onSuccess: (result) =>
-                    (input.threadId === undefined
-                      ? Effect.void
-                      : linkCreatedPullRequest({
-                          threadId: input.threadId,
-                          cwd: input.cwd,
-                          result,
-                          commandId: serverCommandId("pr-created-link"),
-                        }).pipe(
-                          Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
-                          Effect.provideService(ProjectService.ProjectService, projectService),
-                          Effect.provideService(
-                            RepositoryIdentityResolver.RepositoryIdentityResolver,
-                            repositoryIdentityResolver,
-                          ),
-                        )
-                    ).pipe(
-                      Effect.andThen(
-                        refreshPushedPullRequests(input, result).pipe(
-                          Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
-                          Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
-                          Effect.provideService(
-                            PullRequestService.PullRequestService,
-                            pullRequests,
-                          ),
+              }),
+            ).pipe(
+              Effect.matchCauseEffect({
+                // Earlier steps (branch, commit) may have landed before the failing one.
+                onFailure: (cause) =>
+                  refreshGitStatus(input.cwd).pipe(Effect.andThen(Queue.failCause(queue, cause))),
+                onSuccess: (result) =>
+                  (input.threadId === undefined
+                    ? Effect.void
+                    : linkCreatedPullRequest({
+                        threadId: input.threadId,
+                        cwd: input.cwd,
+                        result,
+                        commandId: serverCommandId("pr-created-link"),
+                      }).pipe(
+                        Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
+                        Effect.provideService(ProjectService.ProjectService, projectService),
+                        Effect.provideService(
+                          RepositoryIdentityResolver.RepositoryIdentityResolver,
+                          repositoryIdentityResolver,
                         ),
+                      )
+                  ).pipe(
+                    Effect.andThen(
+                      refreshPushedPullRequests(input, result).pipe(
+                        Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
+                        Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
+                        Effect.provideService(PullRequestService.PullRequestService, pullRequests),
                       ),
-                      Effect.andThen(refreshGitStatus(input.cwd)),
-                      Effect.andThen(Queue.end(queue).pipe(Effect.asVoid)),
                     ),
-                }),
-              ),
+                    Effect.andThen(refreshGitStatus(input.cwd)),
+                    Effect.andThen(Queue.end(queue).pipe(Effect.asVoid)),
+                  ),
+              }),
+            ),
           ),
-        [WS_METHODS.gitResolvePullRequest]: (input) => gitWorkflow.resolvePullRequest(input),
+        [WS_METHODS.gitResolvePullRequest]: (input) =>
+          userAction(gitWorkflow.resolvePullRequest(input)),
         [WS_METHODS.gitPreparePullRequestThread]: (input) =>
           (input.mode === "local"
             ? assertCheckoutIdle("GitWorkflowService.preparePullRequestThread", input.cwd)
             : Effect.void
           ).pipe(
-            Effect.andThen(gitWorkflow.preparePullRequestThread(input)),
+            Effect.andThen(userAction(gitWorkflow.preparePullRequestThread(input))),
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
         [WS_METHODS.vcsListRefs]: (input) => gitWorkflow.listRefs(input),

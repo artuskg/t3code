@@ -77,6 +77,8 @@ export const discovery = {
   type: "cli",
   kind: SourceControlProviderKind.make("forgejo"),
   label: "Forgejo / Gitea",
+  // Privacy fork: gt and fj run only for a source-control action the user starts.
+  explicitOnly: { executables: ["gt"] },
   executable: "gt",
   // Graphite's CLI is also `gt`; it answers `--version` but rejects the `version` command.
   versionArgs: ["version"],
@@ -117,6 +119,7 @@ export const makeDiscovery = Effect.gen(function* () {
     kind: SourceControlProviderKind.make("forgejo"),
     label: discovery.label,
     installHint: discovery.installHint,
+    explicitOnly: { executables: ["fj", "gt"] },
     probe: Effect.fn("ForgejoSourceControlProvider.discovery")(function* (cwd: string) {
       const remoteUrl = yield* process
         .run({

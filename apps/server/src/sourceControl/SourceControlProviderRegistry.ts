@@ -20,6 +20,7 @@ import * as SourceControlProvider from "@t3tools/source-control-core/server/Sour
 import {
   probeSourceControlProvider,
   refineUnknownRemoteProvider,
+  SourceControlExplicitAction,
   type SourceControlProviderDiscoverySpec,
   type UnknownRemoteVerdict,
 } from "@t3tools/source-control-core/server/discovery";
@@ -341,7 +342,15 @@ export const makeWithProviders = Effect.fn("makeSourceControlProviderRegistryWit
 
     const resolveHandle: SourceControlProviderRegistry["Service"]["resolveHandle"] = (input) =>
       (input.context === undefined
-        ? Cache.get(providerContextCache, input.cwd)
+        ? Cache.get(providerContextCache, input.cwd).pipe(
+            // Privacy fork: a passive lookup leaves a remote only a host CLI could claim unknown;
+            // an action the user started asks again.
+            Effect.flatMap((context) =>
+              Effect.flatMap(Effect.service(SourceControlExplicitAction), (explicit) =>
+                explicit ? refineContext(input.cwd, context) : Effect.succeed(context),
+              ),
+            ),
+          )
         : refineContext(input.cwd, input.context)
       ).pipe(
         Effect.map((context) => {

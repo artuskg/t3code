@@ -17,7 +17,10 @@ import {
   VcsProcessSpawnError,
   VcsProcessTimeoutError,
 } from "@t3tools/contracts";
-import { firstNonEmptyLine } from "@t3tools/source-control-core/server/discovery";
+import {
+  firstNonEmptyLine,
+  SourceControlExplicitAction,
+} from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
@@ -1942,6 +1945,7 @@ it.effect("discovers a gt login without an authenticated verification", () => {
     assert.strictEqual(probed.auth.status, "authenticated");
     assert.deepStrictEqual(probed.auth.account, Option.some("maria"));
   }).pipe(
+    Effect.provideService(SourceControlExplicitAction, true),
     Effect.provideService(HostProcess.HomeDirectory, "/home/maria"),
     Effect.provideService(SpawnExecutableResolution, (command) =>
       command === "gt" ? onPath(command) : undefined,
@@ -2029,6 +2033,7 @@ it.effect("sends a repository named without its server where Settings says it go
     );
     assert.notInclude(asked, "config");
   }).pipe(
+    Effect.provideService(SourceControlExplicitAction, true),
     Effect.provideService(HostProcess.HomeDirectory, "/home/maria"),
     Effect.provideService(SpawnExecutableResolution, (command) =>
       command === "gt" ? onPath(command) : undefined,
@@ -2131,6 +2136,7 @@ it.effect(
       const unsettled = yield* spec.refineUnknownRemote(unknownRemote).pipe(Effect.result);
       assert.strictEqual(unsettled._tag, "Failure");
     }).pipe(
+      Effect.provideService(SourceControlExplicitAction, true),
       Effect.provideService(HostProcess.HomeDirectory, "/home/maria"),
       Effect.provideService(SpawnExecutableResolution, (command) =>
         command === "gt" ? onPath(command) : undefined,
@@ -2771,6 +2777,7 @@ it.effect(
           );
           assert.include(commands, "fj version");
         }).pipe(
+          Effect.provideService(SourceControlExplicitAction, true),
           Effect.provide(
             Layer.mergeAll(
               Layer.mock(ForgejoCli.ForgejoCli)({
@@ -2886,6 +2893,7 @@ it.effect.each([
       assert.include(result.installHint, hint);
       assert.notInclude(result.installHint, "Install");
     }).pipe(
+      Effect.provideService(SourceControlExplicitAction, true),
       Effect.provideService(SpawnExecutableResolution, onPath),
       Effect.provide(
         Layer.mergeAll(
@@ -2939,6 +2947,7 @@ it.effect("does not call a valid fj login on an HTTP-only server unauthenticated
     assert.strictEqual(result.executable, "fj");
     assert.notStrictEqual(result.auth.status, "unauthenticated");
   }).pipe(
+    Effect.provideService(SourceControlExplicitAction, true),
     Effect.provideService(SpawnExecutableResolution, onPath),
     Effect.provideService(
       FileSystem.FileSystem,

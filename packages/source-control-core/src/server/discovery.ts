@@ -11,6 +11,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import type * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
@@ -36,7 +37,29 @@ interface SourceControlDiscoverySpecBase {
   readonly kind: SourceControlProviderKind;
   readonly label: string;
   readonly installHint: string;
+  /**
+   * Privacy fork: outside a {@link SourceControlExplicitAction}, discovery finds these
+   * executables on PATH and checks nothing, and remote refinement leaves the remote unknown.
+   * Neither spawns a process nor reads a sign-in.
+   */
+  readonly explicitOnly?: { readonly executables: ReadonlyArray<string> };
 }
+
+/**
+ * Privacy fork: true only while a source-control action the user started for one host runs.
+ * Discovery for the palette, thread views, Settings and mobile runs without it.
+ */
+export const SourceControlExplicitAction = Context.Reference<boolean>(
+  "t3/sourceControl/ExplicitAction",
+  { defaultValue: () => false },
+);
+
+/** Runs `effect` as a source-control action the user started. */
+export const explicitSourceControlAction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.provideService(effect, SourceControlExplicitAction, true);
+
+export const NOT_CHECKED_DETAIL =
+  "Not checked automatically. T3 Code runs this host's CLI only for a source-control action you start.";
 
 export type SourceControlCliDiscoverySpec = SourceControlDiscoverySpecBase & {
   readonly type: "cli";
@@ -262,6 +285,42 @@ export function probeSourceControlProvider(input: {
   readonly process: SourceControlHost.SourceControlHost["Service"]["process"];
   readonly cwd: string;
 }): Effect.Effect<SourceControlProviderDiscoveryItem> {
+  const spec = input.spec;
+  const explicitOnly = spec.explicitOnly;
+  if (explicitOnly === undefined) return probeAnySourceControlProvider(input);
+  return Effect.gen(function* () {
+    if (yield* SourceControlExplicitAction) return yield* probeAnySourceControlProvider(input);
+    // A PATH lookup spawns nothing; the CLI and its sign-in stay unasked.
+    for (const executable of explicitOnly.executables) {
+      if (yield* isExecutableOnPath(executable))
+        return {
+          kind: spec.kind,
+          label: spec.label,
+          executable,
+          status: "available",
+          version: Option.none(),
+          installHint: spec.installHint,
+          detail: Option.none(),
+          auth: unknownAuth(NOT_CHECKED_DETAIL),
+        } satisfies SourceControlProviderDiscoveryItem;
+    }
+    return {
+      kind: spec.kind,
+      label: spec.label,
+      status: "missing",
+      version: Option.none(),
+      installHint: spec.installHint,
+      detail: Option.none(),
+      auth: unknownAuth(spec.installHint),
+    } satisfies SourceControlProviderDiscoveryItem;
+  });
+}
+
+function probeAnySourceControlProvider(input: {
+  readonly spec: SourceControlProviderDiscoverySpec;
+  readonly process: SourceControlHost.SourceControlHost["Service"]["process"];
+  readonly cwd: string;
+}): Effect.Effect<SourceControlProviderDiscoveryItem> {
   if (input.spec.type === "managed-cli") return input.spec.probe(input.cwd);
   if (input.spec.type === "api") {
     return input.spec.probeAuth.pipe(
@@ -420,12 +479,26 @@ export interface UnknownRemoteVerdict {
   readonly settled: boolean;
 }
 
-function refineWithSpec(input: {
+type RefineInput = {
   readonly spec: SourceControlProviderDiscoverySpec;
   readonly process: SourceControlHost.SourceControlHost["Service"]["process"];
   readonly cwd: string;
   readonly context: SourceControlProvider.SourceControlProviderContext;
-}): Effect.Effect<SourceControlProviderInfo | null, Cause.YieldableError> {
+};
+
+function refineWithSpec(
+  input: RefineInput,
+): Effect.Effect<SourceControlProviderInfo | null, Cause.YieldableError> {
+  if (input.spec.explicitOnly === undefined) return refineWithAnySpec(input);
+  // Unanswered, so the registry neither caches the answer nor treats the remote as settled.
+  return Effect.flatMap(Effect.service(SourceControlExplicitAction), (explicit) =>
+    explicit ? refineWithAnySpec(input) : Effect.fail(new UnknownRemoteUnanswered()),
+  );
+}
+
+function refineWithAnySpec(
+  input: RefineInput,
+): Effect.Effect<SourceControlProviderInfo | null, Cause.YieldableError> {
   const { spec, context } = input;
   if (spec.type === "managed-cli") {
     return spec.refineUnknownRemote({ cwd: input.cwd, context });
