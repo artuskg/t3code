@@ -208,7 +208,7 @@ it.effect(
 );
 
 it.effect(
-  "purges threads deleted before upgrading without waiting for the next six-hour pass",
+  "keeps threads deleted before upgrading through the early pass instead of purging their history",
   () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(startupTime);
@@ -254,7 +254,10 @@ it.effect(
 
         yield* TestClock.adjust(5 * minute);
 
-        assert.equal(yield* contentRows, 0);
+        // Privacy fork (C8): the early pass ran, and the deleted thread keeps its history.
+        const stamp = path.join(path.dirname(config.dbPath), "compacted-at-v2");
+        assert.isTrue(yield* fs.exists(stamp));
+        assert.equal(yield* contentRows, 1);
       }).pipe(
         Effect.provide(
           DatabaseStorage.layer.pipe(
