@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as HttpClient from "effect/http/HttpClient";
@@ -75,6 +76,110 @@ import * as MacPermissions from "../permissions/MacPermissions.ts";
 import * as LoopbackTunnel from "../preview/LoopbackTunnel.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as AppleSpeech from "../speech/AppleSpeech.ts";
+
+const portFixture = Effect.fn(function* (runtime?: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const { join } = yield* Path.Path;
+  const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-privacy-port-" });
+  if (runtime !== undefined) {
+    const stateDir = join(home, ".t3", "userdata");
+    yield* fs.makeDirectory(stateDir, { recursive: true });
+    yield* fs.writeFileString(join(stateDir, "server-runtime.json"), runtime);
+  }
+  const flag = globalThis as { __T3CODE_DESKTOP_PRIVACY_IDENTITY__?: boolean };
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      flag.__T3CODE_DESKTOP_PRIVACY_IDENTITY__ = true;
+    }),
+    () =>
+      Effect.sync(() => {
+        delete flag.__T3CODE_DESKTOP_PRIVACY_IDENTITY__;
+      }),
+  );
+  return home;
+});
+
+it.effect.each([
+  ["missing runtime file", undefined, 3774],
+  ["malformed runtime file", "{", 3774],
+  ["non-integer service port", '{"port":3774.5}', 3774],
+  ["string service port", '{"port":"3774"}', 3774],
+  ["stock service on 3773", '{"port":3773}', 3774],
+  ["stock service on 3774", '{"port":3774,"pid":1234}', 3775],
+] as const)("Privacy port scan with %s", ([, runtime, expected]) =>
+  Effect.gen(function* () {
+    const home = yield* portFixture(runtime);
+    const probes: Array<readonly [number, string]> = [];
+    const selected = yield* DesktopApp.resolveDesktopBackendPort(Option.none(), home).pipe(
+      Effect.provide(
+        Layer.mock(NetService.NetService, {
+          canListenOnHost: (port, host) =>
+            Effect.sync(() => {
+              probes.push([port, host]);
+              return true;
+            }),
+        }),
+      ),
+    );
+    assert.deepEqual(selected, { port: expected, selectedByScan: true, startPort: 3774 });
+    assert.deepEqual(probes, [
+      [expected, "127.0.0.1"],
+      [expected, "0.0.0.0"],
+      [expected, "::"],
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("skips the service port after earlier candidates fail a probe", () =>
+  Effect.gen(function* () {
+    const home = yield* portFixture('{"port":3775}');
+    const selected = yield* DesktopApp.resolveDesktopBackendPort(Option.none(), home).pipe(
+      Effect.provide(
+        Layer.mock(NetService.NetService, {
+          canListenOnHost: (port, host) =>
+            Effect.sync(() => {
+              assert.notEqual(port, 3775);
+              return port !== 3774 || host !== "::";
+            }),
+        }),
+      ),
+    );
+    assert.equal(selected.port, 3776);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([3773, 3774])("uses explicit port %i and warns only on collision", (port) =>
+  Effect.gen(function* () {
+    const home = yield* portFixture('{"port":3774}');
+    const warnings: unknown[] = [];
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(message);
+    });
+    const selected = yield* DesktopApp.resolveDesktopBackendPort(Option.some(port), home).pipe(
+      Effect.provide(Layer.mergeAll(Layer.mock(NetService.NetService, {}), Logger.layer([logger]))),
+    );
+    assert.deepEqual(selected, { port, selectedByScan: false });
+    assert.deepEqual(
+      warnings,
+      port === 3774 ? [["configured backend port is reserved by the stock T3 service"]] : [],
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps port 3773 for the stock desktop without reading a runtime file", () =>
+  DesktopApp.resolveDesktopBackendPort(Option.none(), "/fixture-home").pipe(
+    Effect.map((selected) =>
+      assert.deepEqual(selected, { port: 3773, selectedByScan: true, startPort: 3773 }),
+    ),
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.mock(NetService.NetService, { canListenOnHost: () => Effect.succeed(true) }),
+        FileSystem.layerNoop({ readFileString: () => Effect.die("unexpected runtime file read") }),
+        Path.layer,
+      ),
+    ),
+  ),
+);
 
 interface StubbedDesktop {
   readonly localEnvironmentEnabled: boolean;

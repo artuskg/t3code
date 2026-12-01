@@ -1,7 +1,9 @@
 import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -37,6 +39,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopStartupRecovery from "./DesktopStartupRecovery.ts";
 import * as DesktopState from "./DesktopState.ts";
+import { isPrivacyIdentityBuild, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import * as DesktopRemoteUpdates from "../updates/DesktopRemoteUpdates.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
@@ -46,7 +49,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
 
-const DEFAULT_DESKTOP_BACKEND_PORT = 3773;
+const DEFAULT_DESKTOP_BACKEND_PORT = 3774;
+const STOCK_DESKTOP_BACKEND_PORT = 3773;
 const MAX_TCP_PORT = 65_535;
 const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1", "0.0.0.0", "::"] as const;
 
@@ -88,10 +92,43 @@ const { logInfo: logBootstrapInfo, logWarning: logBootstrapWarning } =
 const { logInfo: logStartupInfo, logError: logStartupError } =
   DesktopObservability.makeComponentLogger("desktop-startup");
 
-const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(function* (
+const decodeServicePort = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      port: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_TCP_PORT })),
+    }),
+  ),
+);
+
+const readStockServicePort = Effect.fn("readStockServicePort")(function* (homeDirectory: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const { join } = yield* Path.Path;
+  const stateDir = resolveDesktopStateDir({
+    baseDir: join(homeDirectory, ".t3"),
+    isDevelopment: false,
+    joinPath: join,
+    t3Home: Option.none(),
+  });
+  const runtime = yield* fs
+    .readFileString(join(stateDir, "server-runtime.json"))
+    .pipe(Effect.option);
+  return Option.flatMap(runtime, decodeServicePort).pipe(Option.map(({ port }) => port));
+});
+
+export const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(function* (
   configuredPort: Option.Option<number>,
+  homeDirectory: string,
 ) {
+  const privacyBuild = isPrivacyIdentityBuild();
+  const servicePort = privacyBuild
+    ? Option.getOrNull(yield* readStockServicePort(homeDirectory))
+    : null;
   if (Option.isSome(configuredPort)) {
+    if (configuredPort.value === servicePort) {
+      yield* logBootstrapWarning("configured backend port is reserved by the stock T3 service", {
+        port: configuredPort.value,
+      });
+    }
     return {
       port: configuredPort.value,
       selectedByScan: false,
@@ -99,7 +136,9 @@ const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(functio
   }
 
   const net = yield* NetService.NetService;
-  for (let port = DEFAULT_DESKTOP_BACKEND_PORT; port <= MAX_TCP_PORT; port += 1) {
+  const startPort = privacyBuild ? DEFAULT_DESKTOP_BACKEND_PORT : STOCK_DESKTOP_BACKEND_PORT;
+  for (let port = startPort; port <= MAX_TCP_PORT; port += 1) {
+    if (port === servicePort) continue;
     let availableOnEveryHost = true;
 
     for (const host of DESKTOP_BACKEND_PORT_PROBE_HOSTS) {
@@ -113,12 +152,13 @@ const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(functio
       return {
         port,
         selectedByScan: true,
+        startPort,
       } as const;
     }
   }
 
   return yield* new DesktopBackendPortUnavailableError({
-    startPort: DEFAULT_DESKTOP_BACKEND_PORT,
+    startPort,
     maxPort: MAX_TCP_PORT,
     hosts: DESKTOP_BACKEND_PORT_PROBE_HOSTS,
   });
@@ -252,7 +292,10 @@ const startLocalBackend = Effect.gen(function* () {
     return false;
   }
 
-  const backendPortSelection = yield* resolveDesktopBackendPort(environment.configuredBackendPort);
+  const backendPortSelection = yield* resolveDesktopBackendPort(
+    environment.configuredBackendPort,
+    environment.homeDirectory,
+  );
   const backendPort = backendPortSelection.port;
   yield* logBootstrapInfo(
     backendPortSelection.selectedByScan
@@ -260,7 +303,7 @@ const startLocalBackend = Effect.gen(function* () {
       : "using configured backend port",
     {
       port: backendPort,
-      ...(backendPortSelection.selectedByScan ? { startPort: DEFAULT_DESKTOP_BACKEND_PORT } : {}),
+      ...(backendPortSelection.selectedByScan ? { startPort: backendPortSelection.startPort } : {}),
     },
   );
 
