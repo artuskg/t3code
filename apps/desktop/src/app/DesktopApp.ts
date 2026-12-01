@@ -1,9 +1,7 @@
 import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
-import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -39,7 +37,8 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopStartupRecovery from "./DesktopStartupRecovery.ts";
 import * as DesktopState from "./DesktopState.ts";
-import { isPrivacyIdentityBuild, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
+import { isPrivacyIdentityBuild } from "./DesktopStatePaths.ts";
+import { readStockServicePort } from "./DesktopStockServiceRuntime.ts";
 import * as DesktopRemoteUpdates from "../updates/DesktopRemoteUpdates.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
@@ -91,29 +90,6 @@ const { logInfo: logBootstrapInfo, logWarning: logBootstrapWarning } =
 
 const { logInfo: logStartupInfo, logError: logStartupError } =
   DesktopObservability.makeComponentLogger("desktop-startup");
-
-const decodeServicePort = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      port: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_TCP_PORT })),
-    }),
-  ),
-);
-
-const readStockServicePort = Effect.fn("readStockServicePort")(function* (homeDirectory: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const { join } = yield* Path.Path;
-  const stateDir = resolveDesktopStateDir({
-    baseDir: join(homeDirectory, ".t3"),
-    isDevelopment: false,
-    joinPath: join,
-    t3Home: Option.none(),
-  });
-  const runtime = yield* fs
-    .readFileString(join(stateDir, "server-runtime.json"))
-    .pipe(Effect.option);
-  return Option.flatMap(runtime, decodeServicePort).pipe(Option.map(({ port }) => port));
-});
 
 export const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(function* (
   configuredPort: Option.Option<number>,

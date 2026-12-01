@@ -1,4 +1,4 @@
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deferred from "effect/Deferred";
@@ -9,8 +9,10 @@ import * as Logger from "effect/Logger";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as HttpClient from "effect/http/HttpClient";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -25,6 +27,7 @@ vi.mock("../ipc/DesktopIpcHandlers.ts", () => ({
 }));
 vi.mock("../updates/DesktopRemoteUpdates.ts", () => ({ listen: Effect.void }));
 vi.mock("./DesktopStartupRecovery.ts", () => ({ listen: Effect.void }));
+vi.mock("./DesktopStockServiceRuntime.ts", { spy: true });
 
 import * as DesktopApp from "./DesktopApp.ts";
 import * as DesktopAppActivation from "./DesktopAppActivation.ts";
@@ -37,6 +40,7 @@ import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
 import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
 import * as DesktopState from "./DesktopState.ts";
+import { readStockServicePort } from "./DesktopStockServiceRuntime.ts";
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -167,19 +171,116 @@ it.effect.each([3773, 3774])("uses explicit port %i and warns only on collision"
 );
 
 it.effect("keeps port 3773 for the stock desktop without reading a runtime file", () =>
-  DesktopApp.resolveDesktopBackendPort(Option.none(), "/fixture-home").pipe(
-    Effect.map((selected) =>
-      assert.deepEqual(selected, { port: 3773, selectedByScan: true, startPort: 3773 }),
-    ),
-    Effect.provide(
-      Layer.mergeAll(
-        Layer.mock(NetService.NetService, { canListenOnHost: () => Effect.succeed(true) }),
-        FileSystem.layerNoop({ readFileString: () => Effect.die("unexpected runtime file read") }),
-        Path.layer,
-      ),
-    ),
-  ),
+  Effect.gen(function* () {
+    const reader = vi.mocked(readStockServicePort);
+    reader.mockClear();
+    const selected = yield* DesktopApp.resolveDesktopBackendPort(Option.none(), "/fixture-home");
+    assert.deepEqual(selected, { port: 3773, selectedByScan: true, startPort: 3773 });
+    assert.equal(reader.mock.calls.length, 0);
+  }).pipe(Effect.provide(availablePortProbes)),
 );
+
+const availablePortProbes = Layer.mock(NetService.NetService, {
+  canListenOnHost: () => Effect.succeed(true),
+});
+
+describe("stock runtime file handling", () => {
+  describe.skipIf(!symlinksSupported)("symlink components", () => {
+    it.effect.each([".t3", "userdata", "server-runtime.json"] as const)(
+      "rejects a symlink at %s",
+      (component) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { join } = yield* Path.Path;
+          const home = yield* portFixture();
+          const stock = join(home, ".t3");
+          const state = join(stock, "userdata");
+          const other = join(home, "separate-fixture");
+
+          if (component === ".t3") {
+            yield* fs.makeDirectory(join(other, "userdata"), { recursive: true });
+            yield* fs.writeFileString(
+              join(other, "userdata", "server-runtime.json"),
+              '{"port":3774}',
+            );
+            yield* fs.symlink(other, stock);
+          } else if (component === "userdata") {
+            yield* fs.makeDirectory(stock);
+            yield* fs.makeDirectory(other);
+            yield* fs.writeFileString(join(other, "server-runtime.json"), '{"port":3774}');
+            yield* fs.symlink(other, state);
+          } else {
+            yield* fs.makeDirectory(state, { recursive: true });
+            yield* fs.writeFileString(other, '{"port":3774}');
+            yield* fs.symlink(other, join(state, "server-runtime.json"));
+          }
+
+          const selected = yield* DesktopApp.resolveDesktopBackendPort(Option.none(), home);
+          assert.equal(selected.port, 3774);
+        }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, availablePortProbes))),
+    );
+  });
+
+  describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "idle FIFO with no writer",
+    () => {
+      // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- A regression can block the OS open without a writer.
+      it.live.each(["automatic scan", "explicit port"] as const)(
+        "returns within 500 ms for %s",
+        (mode) =>
+          Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const { join } = yield* Path.Path;
+            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            const home = yield* portFixture();
+            const state = join(home, ".t3", "userdata");
+            yield* fs.makeDirectory(state, { recursive: true });
+            const fifo = join(state, "server-runtime.json");
+            const exit = yield* spawner.exitCode(ChildProcess.make("mkfifo", [fifo]));
+            assert.equal(Number(exit), 0);
+
+            const explicit = mode === "explicit port";
+            const selected = yield* DesktopApp.resolveDesktopBackendPort(
+              explicit ? Option.some(48123) : Option.none(),
+              home,
+            ).pipe(Effect.timeout("500 millis"));
+            assert.equal(selected.port, explicit ? 48123 : 3774);
+            assert.equal(selected.selectedByScan, !explicit);
+          }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, availablePortProbes))),
+        2_000,
+      );
+    },
+  );
+
+  it.effect.each([
+    ["accepts exactly 64 KiB", '{"port":3774}'.padEnd(64 * 1024), 3775],
+    ["rejects 64 KiB plus one byte", '{"port":3774}'.padEnd(64 * 1024 + 1), 3774],
+    [
+      "rejects valid JSON with a 2 MiB extra field",
+      JSON.stringify({ port: 3774, fixture: "a".repeat(2 << 20) }),
+      3774,
+    ],
+  ] as const)("%s", ([, runtime, expected]) =>
+    Effect.gen(function* () {
+      const home = yield* portFixture(runtime);
+      const selected = yield* DesktopApp.resolveDesktopBackendPort(Option.none(), home);
+      assert.equal(selected.port, expected);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, availablePortProbes))),
+  );
+
+  it.effect("rejects a directory at the leaf", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { join } = yield* Path.Path;
+      const home = yield* portFixture();
+      yield* fs.makeDirectory(join(home, ".t3", "userdata", "server-runtime.json"), {
+        recursive: true,
+      });
+      const selected = yield* DesktopApp.resolveDesktopBackendPort(Option.none(), home);
+      assert.equal(selected.port, 3774);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, availablePortProbes))),
+  );
+});
 
 interface StubbedDesktop {
   readonly localEnvironmentEnabled: boolean;
