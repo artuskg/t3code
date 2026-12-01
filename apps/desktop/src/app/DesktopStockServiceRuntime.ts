@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Node open flags and descriptor stats guard this stock-home read.
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -9,9 +10,13 @@ import { resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 
 const MAX_RUNTIME_BYTES = 64 * 1024;
 const { constants } = NodeFS;
+// Darwin's <sys/fcntl.h> defines O_NOFOLLOW_ANY, which Node does not export.
+const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+const isDarwin = HostProcess.Platform.defaultValue() === "darwin";
 const OPEN_FLAGS =
   constants.O_RDONLY |
-  (constants.O_NOFOLLOW ?? 0) |
+  // Darwin refuses the combination of both flags. O_NOFOLLOW_ANY covers the leaf too.
+  (isDarwin ? DARWIN_O_NOFOLLOW_ANY : (constants.O_NOFOLLOW ?? 0)) |
   (constants.O_NONBLOCK ?? 0) |
   ("O_CLOEXEC" in constants && typeof constants.O_CLOEXEC === "number" ? constants.O_CLOEXEC : 0);
 
@@ -28,7 +33,9 @@ async function readPort(
   homeDirectory: string,
   signal: AbortSignal,
 ): Promise<Option.Option<number>> {
-  const stockHome = NodePath.join(homeDirectory, ".t3");
+  // Resolve the supplied home spelling before checking its stock state path for symlinks.
+  const home = isDarwin ? await NodeFSP.realpath(homeDirectory) : homeDirectory;
+  const stockHome = NodePath.join(home, ".t3");
   const stateDir = resolveDesktopStateDir({
     baseDir: stockHome,
     isDevelopment: false,
