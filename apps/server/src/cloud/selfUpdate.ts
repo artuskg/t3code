@@ -40,10 +40,10 @@ import {
   pinnedRuntimePaths,
   prunePinnedRuntimes,
 } from "./pinnedRuntime.ts";
-import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
+import { bootServiceUnitPaths, readBootServiceProgram } from "./bootService.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
+import { isExactServiceVersion } from "./serviceProtocol.ts";
 
 export function resolveServerSelfUpdateCapability(input: {
   readonly desktopManaged: boolean;
@@ -76,7 +76,11 @@ export class ServerSelfUpdate extends Context.Service<
  * install script's `t3` start this home's pinned runtime directly, without one.
  */
 export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on_start")(
-  function* (input: { readonly baseDir: string; readonly managed: boolean }) {
+  function* (input: {
+    readonly baseDir: string;
+    readonly managed: boolean;
+    readonly launcherExecutablePath?: string | undefined;
+  }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const platform = yield* HostProcess.Platform;
@@ -87,24 +91,39 @@ export const pruneRuntimesOnStart = Effect.fn("cloud.server_self_update.prune_on
     if (!input.managed && executablePath !== entryPath && executablePath !== realEntryPath) {
       return [];
     }
-    const unitPath = yield* bootServiceUnitPath();
-    // A stopped service's unit still names the launcher runtime it will start.
-    const unit =
-      unitPath === undefined
-        ? Option.none<string>()
-        : yield* fs.readFile(unitPath).pipe(Effect.map(decodeServiceUnit), Effect.option);
-    const program = Option.flatMapNullishOr(unit, bootServiceProgramOf);
-    // The unit may name it through another spelling of a symlinked T3 home.
-    const references = Option.isNone(program)
-      ? []
-      : [
-          program.value,
-          yield* fs.realPath(program.value).pipe(Effect.orElseSucceed(() => program.value)),
-        ];
+    const skip = (reason: string) =>
+      Effect.logInfo("Skipped pruning unused t3 runtimes.", { reason }).pipe(Effect.as([]));
+    const programs: string[] = [];
+    // Stopped services still need the runtimes named in their units.
+    for (const unitPath of yield* bootServiceUnitPaths()) {
+      const exists = yield* fs.exists(unitPath).pipe(Effect.option);
+      if (Option.isNone(exists)) return yield* skip("a boot service unit could not be checked");
+      if (!exists.value) continue;
+      const program = yield* readBootServiceProgram(unitPath);
+      if (program === undefined)
+        return yield* skip("a boot service unit's program could not be read");
+      programs.push(program);
+    }
+    // The unit can be repointed while the old launcher is still supervising this server.
+    if (input.managed && input.launcherExecutablePath !== undefined) {
+      programs.push(input.launcherExecutablePath);
+    }
+    if (input.managed && programs.length === 0) {
+      return yield* skip("no boot service unit or managed launcher executable was found");
+    }
+    const references = new Set<string>();
+    for (const program of programs) {
+      if (!path.isAbsolute(program)) return yield* skip("a launcher executable is not absolute");
+      const realProgram = yield* fs.realPath(program).pipe(Effect.option);
+      if (Option.isNone(realProgram))
+        return yield* skip("a launcher executable could not be resolved");
+      references.add(program);
+      references.add(realProgram.value);
+    }
     const removed = yield* prunePinnedRuntimes({
       baseDir: input.baseDir,
       keep: [packageJson.version],
-      references,
+      references: [...references],
     });
     if (removed.length > 0) {
       yield* Effect.logInfo("Removed unused t3 runtimes.", { versions: removed });
@@ -150,9 +169,11 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
   const inFlight = yield* Ref.make(false);
 
-  yield* pruneRuntimesOnStart({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
-    Effect.forkScoped,
-  );
+  yield* pruneRuntimesOnStart({
+    baseDir: serverConfig.baseDir,
+    managed: launcher.managed,
+    launcherExecutablePath: launcher.launcherExecutablePath,
+  }).pipe(Effect.forkScoped);
 
   const capability: ServerSelfUpdateCapability | null =
     serverConfig.mode === "desktop" ? "desktop-managed" : launcher.managed ? "boot-service" : null;

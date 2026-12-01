@@ -49,6 +49,7 @@ import {
   parseServiceState,
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
+  serviceUnitProgramOf,
   systemdUnitDirectoryOf,
   type ServiceState,
 } from "./serviceProtocol.ts";
@@ -608,22 +609,62 @@ const readSystemdUnitDirectory = Effect.fn("cloud.boot_service.read_systemd_unit
   Effect.orElseSucceed(() => undefined),
 );
 
-/** Where this platform's service manager keeps the unit, whether or not one is installed. */
-export const bootServiceUnitPath = Effect.fn("cloud.boot_service.unit_path")(function* () {
+/** All known service definitions that may retain a runtime, including ones installed by an admin. */
+export const bootServiceUnitPaths = Effect.fn("cloud.boot_service.unit_paths")(function* () {
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const homeDir = yield* HostProcess.HomeDirectory;
-  if (homeDir === "") return undefined;
-  if (platform === "darwin") return launchdPlistPath(path, homeDir);
+  if (platform === "darwin") {
+    return [
+      path.join("/Library/LaunchDaemons", BOOT_SERVICE_PLIST_FILE),
+      ...(homeDir === "" ? [] : [launchdPlistPath(path, homeDir)]),
+    ];
+  }
+  if (homeDir === "") return [];
   if (platform === "win32") {
     const localAppData = (yield* HostProcess.Environment).LOCALAPPDATA ?? "";
-    return localAppData === "" ? undefined : scheduledTaskPath(path, localAppData);
+    return localAppData === "" ? [] : [scheduledTaskPath(path, localAppData)];
   }
-  if (platform !== "linux") return undefined;
+  if (platform !== "linux") return [];
   const unitDir =
     (yield* readSystemdUnitDirectory(yield* ProcessRunner.ProcessRunner)) ??
     defaultSystemdUnitDir(path, homeDir, (yield* HostProcess.Environment).XDG_CONFIG_HOME ?? "");
-  return path.join(unitDir, BOOT_SERVICE_UNIT_FILE);
+  return [path.join(unitDir, BOOT_SERVICE_UNIT_FILE)];
+});
+
+const decodeLaunchdProgram = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      Program: Schema.optional(Schema.String),
+      ProgramArguments: Schema.optional(Schema.Array(Schema.String)),
+    }),
+  ),
+);
+
+export const readBootServiceProgram = Effect.fn("cloud.boot_service.read_program")(function* (
+  unitPath: string,
+) {
+  const platform = yield* HostProcess.Platform;
+  if (platform !== "darwin") {
+    const fs = yield* FileSystem.FileSystem;
+    return yield* fs.readFile(unitPath).pipe(
+      Effect.map((bytes) => serviceUnitProgramOf(decodeServiceUnit(bytes))),
+      Effect.orElseSucceed(() => undefined),
+    );
+  }
+  // launchd permits both binary and XML plists and uses Program to override argv[0].
+  const runner = yield* ProcessRunner.ProcessRunner;
+  const converted = yield* runner
+    .run({
+      command: "/usr/bin/plutil",
+      args: ["-convert", "json", "-o", "-", "--", unitPath],
+      timeout: "5 seconds",
+      maxOutputBytes: 256 * 1024,
+    })
+    .pipe(Effect.option);
+  if (Option.isNone(converted) || converted.value.code !== 0) return undefined;
+  const unit = decodeLaunchdProgram(converted.value.stdout);
+  return Option.isNone(unit) ? undefined : (unit.value.Program ?? unit.value.ProgramArguments?.[0]);
 });
 
 export class BootServiceUnsupportedError extends Schema.TaggedError<BootServiceUnsupportedError>()(

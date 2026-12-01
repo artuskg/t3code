@@ -129,6 +129,8 @@ export interface ServiceState {
 export interface ServiceLauncherContext {
   readonly protocol: SupportedLauncherProtocol;
   readonly childVersion: string;
+  /** Absent in older launchers of either supported protocol. */
+  readonly launcherExecutablePath?: string;
   readonly update?: ServiceUpdateRecord;
 }
 
@@ -345,6 +347,9 @@ export function decodeServiceLauncherContext(value: string): ServiceLauncherCont
   return {
     protocol: parsed.protocol,
     childVersion: parsed.childVersion,
+    ...(typeof parsed.launcherExecutablePath === "string"
+      ? { launcherExecutablePath: parsed.launcherExecutablePath }
+      : {}),
     ...(update === undefined ? {} : { update }),
   };
 }

@@ -434,18 +434,17 @@ it.layer(NodeServices.layer)("server self update", (it) => {
 
 it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
   const staleVersion = "0.0.1";
-  const otherProcesses = ProcessRunner.ProcessRunner.of({
-    run: () =>
-      Effect.succeed({
-        stdout: "p42\nftxt\nn/bin/sh\n",
-        stderr: "",
-        code: ChildProcessSpawner.ExitCode(0),
-        timedOut: false,
-        stdoutTruncated: false,
-        stderrTruncated: false,
-        stdoutInvalidUtf8: false,
-        stderrInvalidUtf8: false,
-      }),
+  const daemonVersion = "0.1.2";
+  const systemPlistPath = "/Library/LaunchDaemons/com.t3tools.t3code.service.plist";
+  const processOutput = (stdout: string, exitCode = 0) => ({
+    stdout,
+    stderr: "",
+    code: ChildProcessSpawner.ExitCode(exitCode),
+    timedOut: false,
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    stdoutInvalidUtf8: false,
+    stderrInvalidUtf8: false,
   });
 
   const pruneOnStart = Effect.fn("test.prune_on_start")(function* (input: {
@@ -454,6 +453,8 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     readonly symlinkedHome?: boolean;
     readonly servicePlistStarts?: string;
     readonly servicePlistThroughLink?: boolean;
+    readonly daemonPlist?: "program" | "programArguments" | "unknown";
+    readonly launcherVersion?: string;
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -462,7 +463,7 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     const baseDir = input.symlinkedHome ? path.join(tempDir, "linked-home") : realHome;
     const versionsDir = path.join(baseDir, "runtime", "versions");
     yield* TestClock.setTime(24 * 60 * 60 * 1000);
-    for (const version of [staleVersion, packageJson.version]) {
+    for (const version of [staleVersion, daemonVersion, packageJson.version]) {
       const directory = path.join(realHome, "runtime", "versions", version);
       yield* fs.makeDirectory(directory, { recursive: true });
       yield* fs.writeFileString(path.join(directory, "t3"), "");
@@ -472,33 +473,75 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     }
     if (input.symlinkedHome) yield* fs.symlink(realHome, baseDir);
     const userHome = path.join(tempDir, "user");
+    const programHome = input.servicePlistThroughLink ? path.join(tempDir, "alias-home") : baseDir;
+    if (input.servicePlistThroughLink) yield* fs.symlink(realHome, programHome);
+    const programOf = (version: string) =>
+      path.join(programHome, "runtime", "versions", version, "t3");
     if (input.servicePlistStarts !== undefined) {
       const agentsDir = path.join(userHome, "Library", "LaunchAgents");
       yield* fs.makeDirectory(agentsDir, { recursive: true });
-      const programHome = input.servicePlistThroughLink
-        ? path.join(tempDir, "alias-home")
-        : baseDir;
-      if (input.servicePlistThroughLink) yield* fs.symlink(realHome, programHome);
-      const program = path.join(programHome, "runtime", "versions", input.servicePlistStarts, "t3");
       yield* fs.writeFileString(
         path.join(agentsDir, "com.t3tools.t3code.service.plist"),
-        `<plist><dict>\n<key>ProgramArguments</key>\n<array>\n<string>${program}</string>\n<string>__service-launcher</string>\n</array>\n</dict></plist>\n`,
+        `<plist><dict><key>ProgramArguments</key><array><string>${programOf(input.servicePlistStarts)}</string><string>__service-launcher</string></array></dict></plist>`,
       );
+    }
+    const daemonFixture = path.join(tempDir, "system-service.plist");
+    const daemonProgram = programOf(daemonVersion);
+    if (input.daemonPlist !== undefined) {
+      const program =
+        input.daemonPlist === "program"
+          ? `<key>Program</key><string>${daemonProgram}</string>`
+          : "";
+      const arg0 = input.daemonPlist === "program" ? "t3-launcher" : daemonProgram;
+      const contents =
+        input.daemonPlist === "unknown"
+          ? "unrecognized service definition"
+          : `<plist><dict>${program}<key>ProgramArguments</key><array><string>${arg0}</string><string>__service-launcher</string></array></dict></plist>`;
+      yield* fs.writeFileString(daemonFixture, contents);
     }
     // Like `process.execPath`, the running runtime is reported by its real path.
     const executablePath =
       input.executable === "own runtime"
         ? yield* fs.realPath(path.join(versionsDir, packageJson.version, "t3"))
         : "/usr/local/bin/node";
-    const removed = yield* ServerSelfUpdate.pruneRuntimesOnStart({
+    const start = {
       baseDir,
       managed: input.managed ?? false,
-    }).pipe(
+      launcherExecutablePath:
+        input.launcherVersion === undefined ? undefined : programOf(input.launcherVersion),
+    };
+    const removed = yield* ServerSelfUpdate.pruneRuntimesOnStart(start).pipe(
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        exists: (filePath) => fs.exists(filePath === systemPlistPath ? daemonFixture : filePath),
+      }),
       Effect.provideService(HostProcess.ExecutablePath, executablePath),
       Effect.provideService(HostProcess.Platform, "darwin"),
       Effect.provideService(HostProcess.Environment, {}),
       Effect.provideService(HostProcess.HomeDirectory, userHome),
-      Effect.provideService(ProcessRunner.ProcessRunner, otherProcesses),
+      Effect.provideService(ProcessRunner.ProcessRunner, {
+        run: ({ command, args }) => {
+          if (command !== "/usr/bin/plutil") {
+            return Effect.succeed(processOutput("p42\nftxt\nn/bin/sh\n"));
+          }
+          if (args.at(-1) === systemPlistPath) {
+            if (input.daemonPlist === "unknown") return Effect.succeed(processOutput("", 1));
+            const unit =
+              input.daemonPlist === "program"
+                ? {
+                    Program: daemonProgram,
+                    ProgramArguments: ["t3-launcher", "__service-launcher"],
+                  }
+                : { ProgramArguments: [daemonProgram, "__service-launcher"] };
+            return Effect.succeed(processOutput(JSON.stringify(unit)));
+          }
+          const unit =
+            input.servicePlistStarts === undefined
+              ? {}
+              : { ProgramArguments: [programOf(input.servicePlistStarts), "__service-launcher"] };
+          return Effect.succeed(processOutput(JSON.stringify(unit)));
+        },
+      }),
     );
     return { removed, remaining: (yield* fs.readDirectory(versionsDir)).toSorted() };
   });
@@ -507,7 +550,7 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
   it.effect("prunes for a server started from its home's pinned runtime", () =>
     Effect.gen(function* () {
       const { removed, remaining } = yield* pruneOnStart({ executable: "own runtime" });
-      expect(removed).toEqual([staleVersion]);
+      expect(removed.toSorted()).toEqual([staleVersion, daemonVersion]);
       expect(remaining).toEqual([packageJson.version]);
     }),
   );
@@ -515,14 +558,63 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
   it.effect("recognizes its runtime through a symlinked T3 home", () =>
     Effect.gen(function* () {
       const { removed } = yield* pruneOnStart({ executable: "own runtime", symlinkedHome: true });
-      expect(removed).toEqual([staleVersion]);
+      expect(removed.toSorted()).toEqual([staleVersion, daemonVersion]);
     }),
   );
 
-  it.effect("prunes for a boot-service server wherever it runs from", () =>
+  it.effect("skips pruning for a managed server with no unit or launcher reference", () =>
     Effect.gen(function* () {
-      const { removed } = yield* pruneOnStart({ executable: "elsewhere", managed: true });
+      const { removed, remaining } = yield* pruneOnStart({
+        executable: "elsewhere",
+        managed: true,
+      });
+      expect(removed).toEqual([]);
+      expect(remaining).toEqual([staleVersion, daemonVersion, packageJson.version].toSorted());
+    }),
+  );
+
+  it.effect.each([
+    { name: "ProgramArguments", daemonPlist: "programArguments", throughLink: false },
+    { name: "Program through a symlinked home", daemonPlist: "program", throughLink: true },
+  ] as const)(
+    "keeps the system LaunchDaemon runtime named by $name",
+    ({ daemonPlist, throughLink }) =>
+      Effect.gen(function* () {
+        const { removed, remaining } = yield* pruneOnStart({
+          executable: "elsewhere",
+          managed: true,
+          daemonPlist,
+          symlinkedHome: throughLink,
+          servicePlistThroughLink: throughLink,
+        });
+        expect(removed).toEqual([staleVersion]);
+        expect(remaining).toEqual([daemonVersion, packageJson.version].toSorted());
+      }),
+  );
+
+  it.effect("keeps a managed launcher's runtime even when the installed unit names another", () =>
+    Effect.gen(function* () {
+      const { removed, remaining } = yield* pruneOnStart({
+        executable: "elsewhere",
+        managed: true,
+        servicePlistStarts: packageJson.version,
+        launcherVersion: daemonVersion,
+      });
       expect(removed).toEqual([staleVersion]);
+      expect(remaining).toEqual([daemonVersion, packageJson.version].toSorted());
+    }),
+  );
+
+  it.effect("skips pruning when an installed unit's program cannot be resolved", () =>
+    Effect.gen(function* () {
+      const { removed, remaining } = yield* pruneOnStart({
+        executable: "elsewhere",
+        managed: true,
+        daemonPlist: "unknown",
+        servicePlistStarts: packageJson.version,
+      });
+      expect(removed).toEqual([]);
+      expect(remaining).toEqual([staleVersion, daemonVersion, packageJson.version].toSorted());
     }),
   );
 
@@ -537,7 +629,7 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
         servicePlistStarts: staleVersion,
         servicePlistThroughLink: throughLink,
       });
-      expect(removed).toEqual([]);
+      expect(removed).toEqual([daemonVersion]);
       expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
     }),
   );
@@ -546,7 +638,7 @@ it.layer(NodeServices.layer)("pruning runtimes on start", (it) => {
     Effect.gen(function* () {
       const { removed, remaining } = yield* pruneOnStart({ executable: "elsewhere" });
       expect(removed).toEqual([]);
-      expect(remaining).toEqual([staleVersion, packageJson.version].toSorted());
+      expect(remaining).toEqual([staleVersion, daemonVersion, packageJson.version].toSorted());
     }),
   );
 });

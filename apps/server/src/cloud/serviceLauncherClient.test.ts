@@ -82,7 +82,13 @@ it.effect.each([3, SERVICE_LAUNCHER_PROTOCOL])(
         dbPath: "/tmp/state.sqlite",
         status: "pending" as const,
       };
-      const host = new FakeLauncherProcess({ protocol, childVersion: "1.1.0", update: pending });
+      const launcherExecutablePath = protocol === 3 ? undefined : exe("1.0.0");
+      const host = new FakeLauncherProcess({
+        protocol,
+        childVersion: "1.1.0",
+        launcherExecutablePath,
+        update: pending,
+      });
       host.env["HOME"] = root;
       // The launcher reloads the user manager after commit, so oomd's watch must already be mirrored.
       const bin = path.join(root, "bin");
@@ -112,6 +118,7 @@ it.effect.each([3, SERVICE_LAUNCHER_PROTOCOL])(
       const client = yield* makeClient(host, "1.1.0").pipe(
         Effect.provideService(HostProcess.Platform, "linux"),
       );
+      expect(client.launcherExecutablePath).toBe(launcherExecutablePath);
       const prepared = yield* Effect.forkChild(client.prepareTrial({ baseDir }), {
         startImmediately: true,
       });
